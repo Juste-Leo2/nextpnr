@@ -83,10 +83,18 @@ bool are_iologic_compatible(CellInfo *ci_0, CellInfo *ci_1)
         return ci_1->type == id_IDDR;
     case ID_ODDRC:
         return ci_1->type == id_IDDRC;
+    case ID_OSER8:
+        return ci_1->type == id_IDES8;
+    case ID_OSER8_MEM:
+        return ci_1->type == id_IDES8_MEM;
     case ID_IDDR:
         return ci_1->type == id_ODDR;
     case ID_IDDRC:
         return ci_1->type == id_ODDRC;
+    case ID_IDES8:
+        return ci_1->type == id_OSER8;
+    case ID_IDES8_MEM:
+        return ci_1->type == id_OSER8_MEM;
     default:
         return false;
     }
@@ -135,11 +143,22 @@ void GowinPacker::pack_bi_output_iol(CellInfo &ci, std::vector<IdString> &nets_t
     case ID_OSER4:
         out_mode = "ODDRX2";
         break;
-    case ID_OSER8:
+    case ID_OSER8: /* fall-through */
+    case ID_OSER8_MEM:
         out_mode = "ODDRX4";
         break;
     }
     ci.setParam(ctx->id("OUTMODE"), out_mode);
+
+    if (ci.type == id_OSER8_MEM && ci.ports.count(id_TCLK)) {
+        const NetInfo *tclk_net = ci.getPort(id_TCLK);
+        if (tclk_net != nullptr && tclk_net->driver.cell != nullptr && tclk_net->driver.port == id_DQSW270) {
+            if (!ci.params.count(id_TCLK_SOURCE) || ci.params.at(id_TCLK_SOURCE).as_string() == "DEFAULT") {
+                ci.setParam(id_TCLK_SOURCE, Property("DQSW270"));
+            }
+        }
+        ci.disconnectPort(id_TCLK);
+    }
 
     // disconnect Q output: it is wired internally
     nets_to_remove.push_back(ci.getPort(out_port)->name);
@@ -160,7 +179,8 @@ void GowinPacker::pack_bi_output_iol(CellInfo &ci, std::vector<IdString> &nets_t
         ci.disconnectPort(tx_port);
     } else { // disconnect TXx ports, ignore these nets
         switch (ci.type.hash()) {
-        case ID_OSER8:
+        case ID_OSER8: /* fall-through */
+        case ID_OSER8_MEM:
             ci.disconnectPort(id_TX3);
             ci.disconnectPort(id_TX2); /* fall-through */
         case ID_OSER4:
@@ -296,7 +316,8 @@ void GowinPacker::reconnect_ides_outs(CellInfo *ci)
             ci->renamePort(ctx->idf("Q%d", 6 - i), dest_ports[i + (gw5a ? 1 : base)]);
         }
         break;
-    case ID_IDES8:
+    case ID_IDES8: /* fall-through */
+    case ID_IDES8_MEM:
         for (int i = 0; i < 8; ++i) {
             ci->renamePort(ctx->idf("Q%d", 7 - i), dest_ports[i + base]);
         }
@@ -320,6 +341,15 @@ void GowinPacker::pack_ides_iol(CellInfo &ci, std::vector<IdString> &nets_to_rem
     BelId iob_bel = in_iob->bel;
 
     BelId l_bel = get_iologici_bel(in_iob);
+    // check compatible Input and Output iologic if any
+    BelId out_l_bel = get_iologico_bel(in_iob);
+    if (out_l_bel != BelId() && !ctx->checkBelAvail(out_l_bel)) {
+        CellInfo *out_iologic_ci = ctx->getBoundBelCell(out_l_bel);
+        if (!are_iologic_compatible(&ci, out_iologic_ci)) {
+            log_error("IOLOGIC %s at %s cannot coexist with %s\n", ctx->nameOf(&ci), ctx->nameOfBel(iob_bel),
+                      ctx->nameOf(out_iologic_ci));
+        }
+    }
     if (l_bel == BelId()) {
         log_error("Can't place IOLOGIC %s at %s\n", ctx->nameOf(&ci), ctx->nameOfBel(iob_bel));
     }
@@ -348,6 +378,9 @@ void GowinPacker::pack_ides_iol(CellInfo &ci, std::vector<IdString> &nets_to_rem
     case ID_IDES8:
         in_mode = "IDDRX4";
         break;
+    case ID_IDES8_MEM:
+        in_mode = "MIDDRX4";
+        break;
     case ID_IDES10:
         in_mode = "IDDRX5";
         break;
@@ -356,6 +389,21 @@ void GowinPacker::pack_ides_iol(CellInfo &ci, std::vector<IdString> &nets_to_rem
         break;
     }
     ci.setParam(ctx->id("INMODE"), in_mode);
+    if (ci.type == id_IDES8_MEM) {
+        if (ci.ports.count(id_ICLK)) {
+            ci.disconnectPort(id_ICLK);
+        }
+        for (int i = 0; i < 3; ++i) {
+            IdString wport = ctx->idf("WADDR[%d]", i);
+            if (ci.ports.count(wport)) {
+                ci.disconnectPort(wport);
+            }
+            IdString rport = ctx->idf("RADDR[%d]", i);
+            if (ci.ports.count(rport)) {
+                ci.disconnectPort(rport);
+            }
+        }
+    }
     // disconnect D input: it is wired internally
     nets_to_remove.push_back(ci.getPort(in_port)->name);
     in_iob->disconnectPort(id_O);
@@ -655,7 +703,7 @@ void GowinPacker::pack_iologic(void)
         if (ctx->debug) {
             log_info("pack %s of type %s.\n", ctx->nameOf(&ci), ci.type.c_str(ctx));
         }
-        if (ci.type.in(id_ODDR, id_ODDRC, id_OSER4, id_OSER8)) {
+        if (ci.type.in(id_ODDR, id_ODDRC, id_OSER4, id_OSER8, id_OSER8_MEM)) {
             pack_bi_output_iol(ci, nets_to_remove);
             create_aux_iologic_cell(ci, ctx->id("OUTMODE"));
             continue;
@@ -665,7 +713,8 @@ void GowinPacker::pack_iologic(void)
             create_aux_iologic_cell(ci, ctx->id("OUTMODE"));
             continue;
         }
-        if (ci.type.in(id_IDDR, id_IDDRC, id_IDES4, id_IDES8, id_IDES10, id_IVIDEO, id_IOLOGICI_EMPTY)) {
+        if (ci.type.in(id_IDDR, id_IDDRC, id_IDES4, id_IDES8, id_IDES8_MEM, id_IDES10, id_IVIDEO,
+                       id_IOLOGICI_EMPTY)) {
             pack_ides_iol(ci, nets_to_remove);
             create_aux_iologic_cell(ci, ctx->id("INMODE"));
             continue;
