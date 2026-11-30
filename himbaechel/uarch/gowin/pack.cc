@@ -295,6 +295,121 @@ void GowinPacker::pack_dlldly(void)
     }
 }
 
+// ===================================
+// DQS & DLL
+// ===================================
+void GowinPacker::pack_dqs(void)
+{
+    log_info("Pack DQSs...\n");
+
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type != id_DQS)
+            continue;
+        NetInfo *dqsin_net = ci->getPort(id_DQSIN);
+        if (dqsin_net == nullptr || dqsin_net->driver.cell == nullptr) {
+            log_error("%s DQS cell has unconnected DQSIN pin.\n", ctx->nameOf(ci));
+        }
+        CellInfo *io_src = net_driven_by(ctx, dqsin_net, is_iob, id_O);
+        if (io_src == nullptr || io_src->bel == BelId()) {
+            log_error("DQSIN source for DQS %s is not a placed IOB (%s).\n", ctx->nameOf(ci),
+                      ctx->nameOf(dqsin_net->driver.cell));
+        }
+        BelId dqs_bel = gwu.get_dqs_bel(io_src->bel);
+        if (dqs_bel == BelId()) {
+            log_error("Can't use IO %s (%s) as DQSIN for DQS %s.\n", ctx->nameOf(io_src), ctx->nameOfBel(io_src->bel),
+                      ctx->nameOf(ci));
+        }
+        if (ci->bel == BelId()) {
+            ctx->bindBel(dqs_bel, ci, STRENGTH_LOCKED);
+        } else if (ci->bel != dqs_bel) {
+            log_error("DQS %s constrained to %s, expected %s for IO %s.\n", ctx->nameOf(ci), ctx->nameOfBel(ci->bel),
+                      ctx->nameOfBel(dqs_bel), ctx->nameOfBel(io_src->bel));
+        }
+        if (ctx->verbose) {
+            log_info("  pack %s at %s (from IO %s)\n", ctx->nameOf(ci), ctx->nameOfBel(dqs_bel),
+                     ctx->nameOfBel(io_src->bel));
+        }
+        ci->disconnectPort(id_DQSIN);
+
+        NetInfo *rst_net = ci->getPort(id_RESET);
+        if (rst_net == nullptr || rst_net->driver.cell == nullptr || rst_net->driver.cell->type.in(id_VCC, id_GND) ||
+            rst_net->name == ctx->id("$PACKER_VCC") || rst_net->name == ctx->id("$PACKER_GND")) {
+            ci->setAttr(id_DQS_NO_RESET, Property("1"));
+        }
+
+        gwu.remove_brackets(ci);
+        for (IdString p : {id_DQSR90, id_DQSW0, id_DQSW270, id_RFLAG, id_WFLAG}) {
+            if (ci->ports.count(p)) {
+                ci->disconnectPort(p);
+            }
+        }
+    }
+}
+
+void GowinPacker::pack_dll(void)
+{
+    log_info("Pack DLLs...\n");
+
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type != id_DLL)
+            continue;
+        gwu.remove_brackets(ci);
+
+        BelId target_dll_bel = BelId();
+        for (int i = 0; i < 8; ++i) {
+            IdString step_port = ctx->idf("STEP%d", i);
+            IdString dqs_port = ctx->idf("DLLSTEP%d", i);
+            NetInfo *step_net = ci->getPort(step_port);
+            if (step_net == nullptr)
+                continue;
+            std::vector<CellInfo *> dqs_users;
+            for (auto &usr : step_net->users) {
+                if (usr.cell->type == id_DQS && usr.port == dqs_port) {
+                    dqs_users.push_back(usr.cell);
+                }
+            }
+            for (CellInfo *dqs_ci : dqs_users) {
+                if (dqs_ci->bel != BelId()) {
+                    BelId b = gwu.get_dll_bel_for_dqs(dqs_ci->bel);
+                    if (b != BelId()) {
+                        if (target_dll_bel == BelId())
+                            target_dll_bel = b;
+                        else if (target_dll_bel != b)
+                            log_error("DLL %s drives DQS cells expecting different DLL corners (%s vs %s).\n",
+                                      ctx->nameOf(ci), ctx->nameOfBel(target_dll_bel), ctx->nameOfBel(b));
+                    }
+                }
+                dqs_ci->disconnectPort(dqs_port);
+            }
+            if (step_net->users.empty()) {
+                ci->disconnectPort(step_port);
+                ctx->nets.erase(step_net->name);
+            }
+        }
+        if (target_dll_bel != BelId() && ci->bel == BelId()) {
+            if (ctx->verbose) {
+                log_info("  pack %s at %s\n", ctx->nameOf(ci), ctx->nameOfBel(target_dll_bel));
+            }
+            ctx->bindBel(target_dll_bel, ci, STRENGTH_LOCKED);
+        }
+    }
+
+    // Disconnect any remaining DQS DLLSTEP ports (e.g. tied to constant or driven without DLL)
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type != id_DQS)
+            continue;
+        for (int i = 0; i < 8; ++i) {
+            IdString dqs_port = ctx->idf("DLLSTEP%d", i);
+            if (ci->ports.count(dqs_port)) {
+                ci->disconnectPort(dqs_port);
+            }
+        }
+    }
+}
+
 // =========================================
 // Create entry points to the clock system
 // =========================================
@@ -614,6 +729,12 @@ void GowinPacker::run(void)
     ctx->check();
 
     pack_dlldly();
+    ctx->check();
+
+    pack_dqs();
+    ctx->check();
+
+    pack_dll();
     ctx->check();
 
     pack_bandgap();

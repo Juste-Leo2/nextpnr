@@ -645,6 +645,9 @@ void GowinImpl::place_constrained_hclk_cells()
             !ci->type.in(id_ODDR, id_ODDRC, id_IDDR, id_IDDRC, id_IOLOGICI_EMPTY, id_IOLOGICO_EMPTY)) {
             return true;
         }
+        if (ci->type == id_DQS) {
+            return true;
+        }
         if (chip_has_pll_hclk && is_pll(ci)) {
             return true;
         }
@@ -655,7 +658,7 @@ void GowinImpl::place_constrained_hclk_cells()
     std::vector<const NetInfo *> net_list;
     auto get_nets = [&](const CellInfo *ci) -> void {
         net_list.clear();
-        if (is_iologici(ci) || is_iologico(ci)) {
+        if (is_iologici(ci) || is_iologico(ci) || ci->type == id_DQS) {
             net_list.push_back(ci->getPort(id_FCLK));
             return;
         }
@@ -934,7 +937,7 @@ void GowinImpl::postRoute()
 
     for (auto &cell : ctx->cells) {
         auto ci = cell.second.get();
-        if (ci->type.in(id_IOLOGICI, id_IOLOGICO, id_IOLOGIC) ||
+        if (ci->type.in(id_IOLOGICI, id_IOLOGICO, id_IOLOGIC, id_DQS) ||
             ((is_iologici(ci) || is_iologico(ci)) && !ci->type.in(id_ODDR, id_ODDRC, id_IDDR, id_IDDRC))) {
             if (visited_hclk_users.find(ci->name) == visited_hclk_users.end()) {
                 // mark FCLK<-HCLK connections

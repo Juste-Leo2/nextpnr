@@ -83,6 +83,8 @@ MIPIOBUF_Z  = 301
 MIPIIBUF_Z  = 302
 
 DLLDLY_Z    = 303 # : 305 reserve for 2 DLLDLYs
+DLL_Z       = 305
+DQS_Z       = 306
 
 PINCFG_Z    = 400
 ADC_Z       = 401
@@ -220,6 +222,20 @@ class IoBel(BBAStruct):
         bba.u32(self.io.index)
         bba.u32(self.dlldly.index)
 
+# io -> dqs/dll bels
+@dataclass
+class IoDqsBel(BBAStruct):
+    io: IdString
+    dqs: IdString
+    dll: IdString
+
+    def serialise_lists(self, context: str, bba: BBAWriter):
+        pass
+    def serialise(self, context: str, bba: BBAWriter):
+        bba.u32(self.io.index)
+        bba.u32(self.dqs.index)
+        bba.u32(self.dll.index)
+
 # wire -> bel for DHCEN bels
 @dataclass
 class WireBel(BBAStruct):
@@ -339,6 +355,7 @@ class ChipExtraData(BBAStruct):
     dcs_bels: list[SpineBel] = field(default_factory = list)
     dhcen_bels: list[WireBel] = field(default_factory = list)
     io_dlldly_bels: list[IoBel] = field(default_factory = list)
+    io_dqs_bels: list[IoDqsBel] = field(default_factory = list)
     segments: list[Segment] = field(default_factory = list)
     spine_select_wires_top: list[SpineSelectWire] = field(default_factory = list)
     spine_select_wires_bottom: list[SpineSelectWire] = field(default_factory = list)
@@ -368,6 +385,9 @@ class ChipExtraData(BBAStruct):
 
     def add_io_dlldly_bel(self, io: str, dlldly: str):
         self.io_dlldly_bels.append(IoBel(self.strs.id(io), self.strs.id(dlldly)))
+
+    def add_io_dqs_bel(self, io: str, dqs: str, dll: str):
+        self.io_dqs_bels.append(IoDqsBel(self.strs.id(io), self.strs.id(dqs), self.strs.id(dll)))
 
     def add_segment(self, x: int, seg_idx: int, min_x: int, min_y: int, max_x: int, max_y: int,
             top_row: int, bottom_row: int, top_wire: str, bottom_wire: str, top_gate_wire: list, bottom_gate_wire: list):
@@ -415,6 +435,9 @@ class ChipExtraData(BBAStruct):
         bba.label(f"{context}_io_dlldly_bels")
         for i, t in enumerate(self.io_dlldly_bels):
             t.serialise(f"{context}_io_dlldly_bel{i}", bba)
+        bba.label(f"{context}_io_dqs_bels")
+        for i, t in enumerate(self.io_dqs_bels):
+            t.serialise(f"{context}_io_dqs_bel{i}", bba)
         bba.label(f"{context}_segments")
         for i, t in enumerate(self.segments):
             t.serialise(f"{context}_segment{i}", bba)
@@ -442,6 +465,7 @@ class ChipExtraData(BBAStruct):
         bba.slice(f"{context}_dcs_bels", len(self.dcs_bels))
         bba.slice(f"{context}_dhcen_bels", len(self.dhcen_bels))
         bba.slice(f"{context}_io_dlldly_bels", len(self.io_dlldly_bels))
+        bba.slice(f"{context}_io_dqs_bels", len(self.io_dqs_bels))
         bba.slice(f"{context}_segments", len(self.segments))
         bba.slice(f"{context}_spine_select_wires_top", len(self.spine_select_wires_top))
         bba.slice(f"{context}_spine_select_wires_bottom", len(self.spine_select_wires_bottom))
@@ -1003,6 +1027,30 @@ def create_extra_funcs(tt: TileType, db: chipdb, x: int, y: int):
                     create_reuse_wire(tt, wire)
                     tt.add_bel_pin(bel, pin, wire, PinType.OUTPUT)
                 io_dlldly_bels[f"{dlldly['io_loc']}/{dlldly['io_bel']}"] = f"X{x}Y{y}/DLLDLY{idx}"
+        elif func == 'dll':
+            bel = tt.create_bel("DLL", "DLL", z = DLL_Z)
+            for pin, wire in desc['in_wires'].items():
+                if pin == 'CLKIN':
+                    create_reuse_wire(tt, wire, "TILE_CLK")
+                else:
+                    create_reuse_wire(tt, wire)
+                tt.add_bel_pin(bel, pin, wire, PinType.INPUT)
+            for pin, wire in desc['out_wires'].items():
+                create_reuse_wire(tt, wire)
+                tt.add_bel_pin(bel, pin, wire, PinType.OUTPUT)
+        elif func == 'dqs':
+            bel = tt.create_bel("DQS", "DQS", z = DQS_Z)
+            for pin, wire in desc['in_wires'].items():
+                if pin == 'PCLK':
+                    create_reuse_wire(tt, wire, "TILE_CLK")
+                elif pin == 'FCLK':
+                    create_reuse_wire(tt, wire, "HCLK")
+                else:
+                    create_reuse_wire(tt, wire)
+                tt.add_bel_pin(bel, pin, wire, PinType.INPUT)
+            for pin, wire in desc['out_wires'].items():
+                create_reuse_wire(tt, wire)
+                tt.add_bel_pin(bel, pin, wire, PinType.OUTPUT)
 
         elif func == 'dqce':
             for idx in range(6):
@@ -1906,6 +1954,18 @@ def create_extra_data(chip: Chip, db: chipdb, chip_flags: int):
     # create iob->dlldly bel map
     for io, dlldly in io_dlldly_bels.items():
         chip.extra_data.add_io_dlldly_bel(io, dlldly)
+    # create iob->dqs/dll bel map
+    for (dqs_y, dqs_x), extra in db.extra_func.items():
+        if 'dqs' not in extra:
+            continue
+        dqs_info = extra['dqs']
+        dll_y, dll_x = dqs_info['dll_loc']
+        dqs_bel_name = f"X{dqs_x}Y{dqs_y}/DQS"
+        dll_bel_name = f"X{dll_x}Y{dll_y}/DLL"
+        for (io_y, io_x) in dqs_info['io_locs']:
+            for ab in ('IOBA', 'IOBB'):
+                if ab in db[io_y, io_x].bels:
+                    chip.extra_data.add_io_dqs_bel(f"X{io_x}Y{io_y}/{ab}", dqs_bel_name, dll_bel_name)
     # create segments
     if hasattr(db, "segments"):
         for y_x_idx, seg in db.segments.items():
