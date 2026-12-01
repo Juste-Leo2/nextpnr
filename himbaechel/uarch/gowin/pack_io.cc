@@ -169,6 +169,9 @@ void GowinPacker::pack_iobs(void)
     log_info("Pack IOBs...\n");
     trim_nextpnr_iobs();
     std::vector<IdString> cells_to_remove;
+    std::vector<CellInfo *> unconstrained_ios;
+    pool<IdString> reserved_n_bels;
+    pool<int> sstl_banks;
 
     for (auto &cell : ctx->cells) {
         CellInfo &ci = *cell.second;
@@ -183,7 +186,11 @@ void GowinPacker::pack_iobs(void)
         }
 
         if (ci.attrs.count(id_BEL) == 0) {
-            log_error("Unconstrained IO:%s\n", ctx->nameOf(&ci));
+            unconstrained_ios.push_back(&ci);
+            continue;
+        }
+        if (ci.attrs.count(id_DIFF_N_BEL)) {
+            reserved_n_bels.insert(ctx->id(ci.attrs.at(id_DIFF_N_BEL).as_string()));
         }
         BelId io_bel = bind_io(ci);
         Loc io_loc = ctx->getBelLocation(io_bel);
@@ -194,6 +201,63 @@ void GowinPacker::pack_iobs(void)
             config_simple_io(ci);
         }
         make_iob_nets(ci);
+
+        // Track banks configured with SSTL/HSTL so unconstrained IOs avoid 1.5V/VREF banks.
+        for (const auto &attr : ci.attrs) {
+            const std::string &aname = attr.first.str(ctx);
+            if (aname.rfind("&IO_TYPE=SSTL", 0) == 0 || aname.rfind("&IO_TYPE=HSTL", 0) == 0) {
+                for (int i = 0; i < ctx->package_info->pads.ssize(); i++) {
+                    const PadInfoPOD &pad = ctx->package_info->pads[i];
+                    if (IdStringList::concat(IdString(pad.tile), IdString(pad.bel)).str(ctx) == ctx->nameOfBel(io_bel)) {
+                        sstl_banks.insert(pad.pad_bank);
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if (!unconstrained_ios.empty()) {
+        if (!ctx->args.options.count("allow-unconstrained")) {
+            log_error("Unconstrained IO:%s (override this error with --vopt allow-unconstrained)\n",
+                      ctx->nameOf(unconstrained_ios[0]));
+        }
+        for (CellInfo *ci : unconstrained_ios) {
+            BelId chosen_bel;
+            for (int pass = 0; pass < 2 && chosen_bel == BelId(); ++pass) {
+                for (int i = 0; i < ctx->package_info->pads.ssize(); ++i) {
+                    const PadInfoPOD &pad = ctx->package_info->pads[i];
+                    if (pass == 0 && (pad.pad_function != 0 || sstl_banks.count(pad.pad_bank))) {
+                        continue;
+                    }
+                    IdStringList bel_list = IdStringList::concat(IdString(pad.tile), IdString(pad.bel));
+                    if (reserved_n_bels.count(ctx->id(bel_list.str(ctx)))) {
+                        continue;
+                    }
+                    BelId cand = ctx->getBelByName(bel_list);
+                    if (cand != BelId() && ctx->checkBelAvail(cand)) {
+                        chosen_bel = cand;
+                        break;
+                    }
+                }
+            }
+            if (chosen_bel == BelId()) {
+                log_error("No available bonded IO BEL for unconstrained IO '%s'\n", ctx->nameOf(ci));
+            }
+            log_warning("IO '%s' is unconstrained and will be automatically placed at %s.\n", ctx->nameOf(ci),
+                        ctx->nameOfBel(chosen_bel));
+            ci->setAttr(id_BEL, std::string(ctx->nameOfBel(chosen_bel)));
+            BelId io_bel = bind_io(*ci);
+            Loc io_loc = ctx->getBelLocation(io_bel);
+            if (io_loc.y == ctx->getGridDimY() - 1) {
+                config_bottom_row(*ci, io_loc);
+            }
+            if (gwu.is_simple_io_bel(io_bel)) {
+                config_simple_io(*ci);
+            }
+            make_iob_nets(*ci);
+        }
     }
 
     for (auto cell : cells_to_remove) {
@@ -519,9 +583,58 @@ void GowinPacker::pack_diff_iobs(void)
 {
     log_info("Pack diff IOBs...\n");
     std::vector<IdString> cells_to_remove, nets_to_remove;
+    std::vector<std::unique_ptr<CellInfo>> new_cells;
 
     for (auto &cell : ctx->cells) {
         CellInfo &ci = *cell.second;
+        if (is_io(&ci) && ci.attrs.count(id_DIFF_N_BEL)) {
+            std::string bel_n_str = ci.attrs.at(id_DIFF_N_BEL).as_string();
+            BelId bel_n = ctx->getBelByNameStr(bel_n_str);
+            if (bel_n == BelId()) {
+                log_error("Differential companion BEL '%s' for %s not found\n", bel_n_str.c_str(), ctx->nameOf(&ci));
+            }
+            if (!ctx->checkBelAvail(bel_n)) {
+                log_error("Can't place differential companion for %s at %s because it's already taken by %s\n",
+                          ctx->nameOf(&ci), ctx->nameOfBel(bel_n), ctx->nameOf(ctx->getBoundBelCell(bel_n)));
+            }
+            bool is_true_lvds = ci.attrs.count(ctx->id("&IO_TYPE=LVDS25")) != 0;
+            IdString diff_type;
+            if (ci.type == id_OBUF) {
+                diff_type = is_true_lvds ? id_TLVDS_OBUF : id_ELVDS_OBUF;
+            } else if (ci.type == id_IOBUF) {
+                diff_type = is_true_lvds ? id_TLVDS_IOBUF : id_ELVDS_IOBUF;
+            } else if (ci.type == id_IBUF) {
+                diff_type = is_true_lvds ? id_TLVDS_IBUF : id_ELVDS_IBUF;
+            } else if (ci.type == id_TBUF) {
+                diff_type = is_true_lvds ? id_TLVDS_TBUF : id_ELVDS_TBUF;
+            } else {
+                log_error("Differential pin pair on %s (%s) is not supported\n", ctx->nameOf(&ci), ci.type.c_str(ctx));
+            }
+
+            std::unique_ptr<CellInfo> iob_n = gwu.create_cell(gwu.create_aux_name(ci.name, 1, "_diff_n$"), ci.type);
+            for (const auto &attr : ci.attrs) {
+                if (!attr.first.str(ctx).empty() && attr.first.str(ctx)[0] == '&') {
+                    iob_n->setAttr(attr.first, attr.second);
+                }
+            }
+            for (const auto &param : ci.params) {
+                if (param.first.str(ctx).rfind("NET_", 0) == 0) {
+                    iob_n->setParam(param.first, param.second);
+                }
+            }
+            ctx->bindBel(bel_n, iob_n.get(), PlaceStrength::STRENGTH_LOCKED);
+            Loc loc_n = ctx->getBelLocation(bel_n);
+            if (loc_n.y == ctx->getGridDimY() - 1) {
+                config_bottom_row(*iob_n, loc_n);
+            }
+            ci.setParam(id_DIFF, std::string("P"));
+            ci.setParam(id_DIFF_TYPE, diff_type.str(ctx));
+            iob_n->setParam(id_DIFF, std::string("N"));
+            iob_n->setParam(id_DIFF_TYPE, diff_type.str(ctx));
+            ci.unsetAttr(id_DIFF_N_BEL);
+            new_cells.push_back(std::move(iob_n));
+            continue;
+        }
         if (!is_diffio(&ci)) {
             continue;
         }
@@ -536,6 +649,9 @@ void GowinPacker::pack_diff_iobs(void)
         switch_diff_ports(ci, pn_cells, nets_to_remove);
     }
 
+    for (auto &ncell : new_cells) {
+        ctx->cells[ncell->name] = std::move(ncell);
+    }
     for (auto cell : cells_to_remove) {
         ctx->cells.erase(cell);
     }

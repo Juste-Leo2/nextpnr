@@ -224,11 +224,11 @@ struct Router2
                 auto iter = bound->wires.find(wire);
                 if (iter != bound->wires.end()) {
                     auto &nd = nets.at(bound->udata);
-                    nd.wires[wire] = std::make_pair(bound->wires.at(wire).pip, 0);
+                    nd.wires[wire] = std::make_pair(iter->second.pip, 0);
                     pwd.curr_cong = 1;
-                    if (bound->wires.at(wire).strength == STRENGTH_PLACER) {
+                    if (iter->second.strength == STRENGTH_PLACER) {
                         pwd.reserved_net = bound->udata;
-                    } else if (bound->wires.at(wire).strength > STRENGTH_PLACER) {
+                    } else if (iter->second.strength > STRENGTH_PLACER) {
                         pwd.reserved_net = PerWireData::RESERVED_UNAVAILABLE;
                     }
                 }
@@ -1321,14 +1321,19 @@ struct Router2
                 if (bound_net != net) {
                     if (ctx->verbose) {
                         if (bound_net != nullptr) {
-                            log_info("Failed to bind wire %s to net %s, bound to net %s\n", ctx->nameOfWire(cursor),
-                                     net->name.c_str(ctx), bound_net->name.c_str(ctx));
+                            log_info("Failed to bind wire %s to net %s (arc %d pre_routed=%d), bound to net %s\n",
+                                     ctx->nameOfWire(cursor), net->name.c_str(ctx), usr_idx.idx(), int(ad.pre_routed),
+                                     bound_net->name.c_str(ctx));
                         } else {
-                            log_info("Failed to bind wire %s to net %s, bound net nullptr\n", ctx->nameOfWire(cursor),
-                                     net->name.c_str(ctx));
+                            log_info("Failed to bind wire %s to net %s (arc %d pre_routed=%d), bound net nullptr\n",
+                                     ctx->nameOfWire(cursor), net->name.c_str(ctx), usr_idx.idx(), int(ad.pre_routed));
                         }
                     }
                     success = false;
+                    break;
+                }
+                auto existing = net->wires.find(cursor);
+                if (existing != net->wires.end() && existing->second.strength > STRENGTH_STRONG) {
                     break;
                 }
             }
@@ -1342,12 +1347,22 @@ struct Router2
             if (ctx->checkPipAvailForNet(p, net)) {
                 NetInfo *bound_net = ctx->getBoundPipNet(p);
                 if (bound_net == nullptr) {
+                    if (ctx->getBoundWireNet(cursor) == net) {
+                        if (ctx->verbose) {
+                            log_info("Router2 bind_and_check: wire %s already bound to net %s, stopping branch trace\n",
+                                     ctx->nameOfWire(cursor), ctx->nameOf(net));
+                        }
+                        break;
+                    }
                     to_bind.push_back(p);
                 }
             } else if (!ad.pre_routed ||
                        ctx->getBoundPipNet(p) != net) { // allow pre routing to break normal validity checking rules
                 if (ctx->verbose) {
-                    log_info("Failed to bind pip %s to net %s\n", ctx->nameOfPip(p), net->name.c_str(ctx));
+                    NetInfo *bpn = ctx->getBoundPipNet(p);
+                    log_info("Failed to bind pip %s to net %s (arc %d pre_routed=%d bound_pip_net=%s)\n",
+                             ctx->nameOfPip(p), net->name.c_str(ctx), usr_idx.idx(), int(ad.pre_routed),
+                             bpn ? bpn->name.c_str(ctx) : "<null>");
                 }
                 success = false;
                 break;

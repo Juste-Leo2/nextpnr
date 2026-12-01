@@ -72,6 +72,70 @@ struct GowinCstReader
         return BelId();
     }
 
+    bool resolvePinBel(const std::string &pin_str, const std::regex &iobelre, IdStringList &out_bel)
+    {
+        std::smatch match_pinloc;
+        IdString pinname = ctx->id(pin_str);
+        const PadInfoPOD *belname =
+                pinLookup(ctx->package_info->pads.get(), ctx->package_info->pads.ssize(), pinname);
+        if (belname != nullptr) {
+            out_bel = IdStringList::concat(IdString(belname->tile), IdString(belname->bel));
+            return true;
+        }
+        if (std::regex_match(pin_str, match_pinloc, iobelre)) {
+            Loc loc = getLoc(match_pinloc, ctx->getGridDimX(), ctx->getGridDimY());
+            BelId bel = ctx->getBelByLocation(loc);
+            if (bel == BelId()) {
+                log_error("Pin %s not found (IO style)\n", pinname.c_str(ctx));
+            }
+            out_bel = IdStringList::parse(ctx, ctx->nameOfBel(bel));
+            return true;
+        }
+        log_error("Pin %s not found (pin# style)\n", pinname.c_str(ctx));
+        return false;
+    }
+
+    std::vector<CellInfo *> findCellsForConstraint(const std::string &pattern, bool allow_wildcard)
+    {
+        CellInfo *exact = ctx->getCellForPinConstraint(pattern);
+        if (exact != nullptr) {
+            return {exact};
+        }
+        std::vector<CellInfo *> matches;
+        if (!allow_wildcard ||
+            (pattern.find('*') == std::string::npos && pattern.find('?') == std::string::npos)) {
+            return matches;
+        }
+        std::string re_str;
+        re_str.reserve(pattern.size() * 2);
+        for (char c : pattern) {
+            if (c == '*') {
+                re_str += ".*";
+            } else if (c == '?') {
+                re_str += '.';
+            } else if (c == '/') {
+                // Gowin CST uses '/' hierarchy separators while Yosys flattens with '.'
+                re_str += "[./]";
+            } else if (std::string(".+()[]{}^$|\\").find(c) != std::string::npos) {
+                re_str += '\\';
+                re_str += c;
+            } else {
+                re_str += c;
+            }
+        }
+        std::regex pat_re(re_str);
+        for (auto &cell : ctx->cells) {
+            const std::string &cname = cell.first.str(ctx);
+            if (cname.rfind("$nextpnr_", 0) == 0) {
+                continue;
+            }
+            if (std::regex_match(cname, pat_re)) {
+                matches.push_back(cell.second.get());
+            }
+        }
+        return matches;
+    }
+
     bool run(void)
     {
         pool<std::pair<IdString, IdStringList>> constrained_cells;
@@ -84,20 +148,19 @@ struct GowinCstReader
 
         log_info("Reading constraints...\n");
         try {
-            // If two locations are specified separated by commas (for differential I/O buffers),
-            // only the first location is actually recognized and used.
-            // And pin A will be Positive and pin B will be Negative in any case.
             std::regex iobre = std::regex("IO_LOC +\"([^\"]+)\" +([^ ,;]+)(, *[^ ;]+)? *;.*[\\s\\S]*");
             std::regex portre = std::regex("IO_PORT +\"([^\"]+)\" +([^;]+;).*[\\s\\S]*");
             std::regex port_attrre = std::regex("([^ =;]+=[^ =;]+) *([^;]*;)");
             std::regex iobelre = std::regex("IO([TRBL])([0-9]+)\\[?([A-Z])\\]?");
             std::regex inslocre =
-                    std::regex("INS_LOC +\"([^\"]+)\" +R([0-9]+)C([0-9]+)\\[([0-9])\\]\\[([AB])\\] *;.*[\\s\\S]*");
+                    std::regex("INS_LOC +\"([^\"]+)\" +R([0-9]+)C([0-9]+)(?:\\[([0-9])\\]\\[([AB])\\])? *;.*[\\s\\S]*");
+            std::regex plllocre =
+                    std::regex("INS_LOC +\"([^\"]+)\" +PLL_([LR])\\[([0-9]+)\\] *;.*[\\s\\S]*");
             std::regex hclkre =
                     std::regex("INS_LOC +\"([^\"]+)\" +(TOP|RIGHT|BOTTOM|LEFT)SIDE\\[([0,1])\\] *;*[\\s\\S]*");
             std::regex clockre = std::regex("CLOCK_LOC +\"([^\"]+)\" +BUF([GS])(\\[([0-7])\\])?[^;]*;.*[\\s\\S]*");
             std::regex adcre = std::regex("USE_ADC_SRC +bus([0-9]) +IO([TRBL])([0-9]+) *;.*[\\s\\S]*");
-            std::smatch match, match_attr, match_pinloc;
+            std::smatch match, match_attr;
             std::string line, pinlines[2];
             std::vector<IdStringList> constrained_clkdivs;
             enum
@@ -105,6 +168,7 @@ struct GowinCstReader
                 ioloc,
                 ioport,
                 insloc,
+                pllloc,
                 clock,
                 hclk,
                 adc
@@ -121,36 +185,36 @@ struct GowinCstReader
                 if (!std::regex_match(line, match, iobre)) {
                     if (std::regex_match(line, match, portre)) {
                         cst_type = ioport;
+                    } else if (std::regex_match(line, match, clockre)) {
+                        cst_type = clock;
+                    } else if (std::regex_match(line, match, plllocre)) {
+                        cst_type = pllloc;
+                    } else if (std::regex_match(line, match, inslocre)) {
+                        cst_type = insloc;
+                    } else if (std::regex_match(line, match, hclkre)) {
+                        cst_type = hclk;
+                    } else if (std::regex_match(line, match, adcre)) {
+                        cst_type = adc;
                     } else {
-                        if (std::regex_match(line, match, clockre)) {
-                            cst_type = clock;
-                        } else {
-                            if (std::regex_match(line, match, inslocre)) {
-                                cst_type = insloc;
-                            } else {
-                                if (std::regex_match(line, match, hclkre)) {
-                                    cst_type = hclk;
-                                } else {
-                                    if (std::regex_match(line, match, adcre)) {
-                                        cst_type = adc;
-                                    } else {
-                                        if ((!line.empty()) && (line.rfind("//", 0) == std::string::npos)) {
-                                            log_warning("Invalid constraint: %s\n", line.c_str());
-                                        }
-                                        continue;
-                                    }
-                                }
-                            }
+                        if ((!line.empty()) && (line.rfind("//", 0) == std::string::npos)) {
+                            log_warning("Invalid constraint: %s\n", line.c_str());
                         }
+                        continue;
                     }
                 }
 
                 IdString net = ctx->id(match[1]);
-                CellInfo *ci = ctx->getCellForPinConstraint(match[1].str());
                 const bool constrains_cell = cst_type != clock && cst_type != adc;
-                if (constrains_cell && ci == nullptr) {
-                    log_info("Cell %s not found\n", net.c_str(ctx));
-                    continue;
+                const bool allow_wildcard = (cst_type == insloc || cst_type == pllloc);
+                std::vector<CellInfo *> matched_cells;
+                CellInfo *ci = nullptr;
+                if (constrains_cell) {
+                    matched_cells = findCellsForConstraint(match[1].str(), allow_wildcard);
+                    if (matched_cells.empty()) {
+                        log_info("Cell %s not found\n", net.c_str(ctx));
+                        continue;
+                    }
+                    ci = matched_cells[0];
                 }
                 switch (cst_type) {
                 case adc: { // USE_ADC_SRC bus# IOLOC
@@ -199,53 +263,97 @@ struct GowinCstReader
                     }
                 } break;
                 case ioloc: { // IO_LOC name pin
-                    int nb_iter = 1;
-                    CellInfo *io_cells[2] = {ci, nullptr};
-
-                    // Prepare pinlines (default: one Pin, one LOC).
                     pinlines[0] = match[2];
-
-                    // Differential case: one Pin (_p), two LOCs separated by a ','
                     if (match[3].length() > 0) {
-                        nb_iter++;
-                        // Uses second pin after removing ','
-                        pinlines[1] = std::regex_replace(match[3].str(), std::regex("^,"), "");
-
-                        // Replaces _p with _n in the name of the cell found for the _p pin, so a
-                        // singleton vector X_p[0] pairs with X_n.
-                        std::string tmp = std::regex_replace(ci->name.str(ctx), std::regex("_p$"), "_n");
-
-                        io_cells[1] = ctx->getCellForPinConstraint(tmp);
-                        if (io_cells[1] == nullptr) {
-                            log_info("Cell %s not found\n", tmp.c_str());
+                        pinlines[1] = std::regex_replace(match[3].str(), std::regex("^, *"), "");
+                        CellInfo *n_cell = nullptr;
+                        if (std::regex_search(ci->name.str(ctx), std::regex("_p$"))) {
+                            std::string tmp = std::regex_replace(ci->name.str(ctx), std::regex("_p$"), "_n");
+                            n_cell = ctx->getCellForPinConstraint(tmp);
+                        }
+                        if (n_cell != nullptr) {
+                            CellInfo *io_cells[2] = {ci, n_cell};
+                            for (int iter = 0; iter < 2; iter++) {
+                                IdStringList bel;
+                                resolvePinBel(pinlines[iter], iobelre, bel);
+                                io_cells[iter]->setAttr(IdString(ID_BEL), bel.str(ctx));
+                                debug_cell(io_cells[iter]->name, bel);
+                            }
+                        } else {
+                            // Single-ended RTL port with differential pin pair P,N in CST.
+                            IdStringList bel_p, bel_n;
+                            resolvePinBel(pinlines[0], iobelre, bel_p);
+                            resolvePinBel(pinlines[1], iobelre, bel_n);
+                            ci->setAttr(IdString(ID_BEL), bel_p.str(ctx));
+                            ci->setAttr(id_DIFF_N_BEL, bel_n.str(ctx));
+                            debug_cell(ci->name, bel_p);
+                        }
+                    } else {
+                        IdStringList bel;
+                        resolvePinBel(pinlines[0], iobelre, bel);
+                        ci->setAttr(IdString(ID_BEL), bel.str(ctx));
+                        debug_cell(ci->name, bel);
+                    }
+                } break;
+                case pllloc: { // INS_LOC name PLL_L[n] / PLL_R[n]
+                    bool want_left = (match[2].str() == "L");
+                    size_t idx = static_cast<size_t>(std::stoi(match[3]));
+                    int half_x = ctx->getGridDimX() / 2;
+                    std::vector<BelId> pll_bels;
+                    for (BelId bel : ctx->getBels()) {
+                        if (!ctx->getBelType(bel).in(id_rPLL, id_PLLVR, id_PLLA)) {
                             continue;
                         }
+                        Loc loc = ctx->getBelLocation(bel);
+                        if ((want_left && loc.x < half_x) || (!want_left && loc.x >= half_x)) {
+                            pll_bels.push_back(bel);
+                        }
                     }
-
-                    for (int iter = 0; iter < nb_iter; iter++) {
-                        IdString pinname = ctx->id(pinlines[iter]);
-                        CellInfo *io_cell = io_cells[iter];
-
-                        const PadInfoPOD *belname =
-                                pinLookup(ctx->package_info->pads.get(), ctx->package_info->pads.ssize(), pinname);
-                        if (belname != nullptr) {
-                            IdStringList bel = IdStringList::concat(IdString(belname->tile), IdString(belname->bel));
-                            io_cell->setAttr(IdString(ID_BEL), bel.str(ctx));
-                            debug_cell(io_cell->name, bel);
-                        } else {
-                            if (std::regex_match(pinlines[iter], match_pinloc, iobelre)) {
-                                // may be it's IOx#[AB] style?
-                                Loc loc = getLoc(match_pinloc, ctx->getGridDimX(), ctx->getGridDimY());
-                                BelId bel = ctx->getBelByLocation(loc);
-                                if (bel == BelId()) {
-                                    log_error("Pin %s not found (TRBL style). \n", pinlines[iter].c_str());
+                    std::sort(pll_bels.begin(), pll_bels.end(), [this](BelId a, BelId b) {
+                        Loc la = ctx->getBelLocation(a), lb = ctx->getBelLocation(b);
+                        return std::tie(la.y, la.x) < std::tie(lb.y, lb.x);
+                    });
+                    if (idx >= pll_bels.size()) {
+                        log_error("PLL_%s[%zu] out of range (%zu available)\n", match[2].str().c_str(), idx,
+                                  pll_bels.size());
+                    }
+                    std::string bel_str = ctx->getBelName(pll_bels[idx]).str(ctx);
+                    for (CellInfo *target : matched_cells) {
+                        target->setAttr(id_BEL, bel_str);
+                        debug_cell(target->name, ctx->getBelName(pll_bels[idx]));
+                    }
+                } break;
+                case insloc: { // INS_LOC name R#C#[#[AB]]
+                    int row = std::stoi(match[2]) - 1;
+                    int col = std::stoi(match[3]) - 1;
+                    if (row < 0 || row >= ctx->getGridDimY() || col < 0 || col >= ctx->getGridDimX()) {
+                        log_error("INS_LOC R%sC%s out of chip bounds\n", match[2].str().c_str(),
+                                  match[3].str().c_str());
+                    }
+                    IdString reg_name = match[4].length() > 0
+                                                ? ctx->idf("INS_LOC_R%dC%d_%s_%s", row + 1, col + 1,
+                                                           match[4].str().c_str(), match[5].str().c_str())
+                                                : ctx->idf("INS_LOC_R%dC%d", row + 1, col + 1);
+                    if (!ctx->region.count(reg_name)) {
+                        ctx->createRectangularRegion(reg_name, col, row, col, row);
+                        if (match[4].length() > 0) {
+                            int slice_idx = std::stoi(match[4].str()) * 2 + (match[5].str() == "B" ? 1 : 0);
+                            Region *reg = ctx->region[reg_name].get();
+                            pool<BelId> filtered;
+                            for (BelId bel : reg->bels) {
+                                int z = ctx->getBelLocation(bel).z;
+                                if (z == slice_idx || z == slice_idx + 8) {
+                                    filtered.insert(bel);
                                 }
-                                io_cell->setAttr(IdString(ID_BEL), std::string(ctx->nameOfBel(bel)));
-                                debug_cell(io_cell->name, ctx->getBelName(bel));
-                            } else {
-                                log_error("Pin %s not found (pin# style)\n", pinname.c_str(ctx));
+                            }
+                            if (!filtered.empty()) {
+                                reg->bels = std::move(filtered);
                             }
                         }
+                    }
+                    Region *reg = ctx->region[reg_name].get();
+                    for (CellInfo *target : matched_cells) {
+                        target->region = reg;
                     }
                 } break;
                 case hclk: {
