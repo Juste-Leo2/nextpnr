@@ -106,32 +106,44 @@ struct GowinCstReader
             (pattern.find('*') == std::string::npos && pattern.find('?') == std::string::npos)) {
             return matches;
         }
-        std::string re_str;
-        re_str.reserve(pattern.size() * 2);
-        for (char c : pattern) {
-            if (c == '*') {
-                re_str += ".*";
-            } else if (c == '?') {
-                re_str += '.';
-            } else if (c == '/') {
-                // Gowin CST uses '/' hierarchy separators while Yosys flattens with '.'
-                re_str += "[./]";
-            } else if (std::string(".+()[]{}^$|\\").find(c) != std::string::npos) {
-                re_str += '\\';
-                re_str += c;
-            } else {
-                re_str += c;
+        auto match_regex = [&](const std::string &pat, bool append_yosys_ff_suffix) {
+            std::string re_str;
+            re_str.reserve(pat.size() * 2 + 32);
+            for (char c : pat) {
+                if (c == '*') {
+                    re_str += ".*";
+                } else if (c == '?') {
+                    re_str += '.';
+                } else if (c == '/') {
+                    // Gowin CST uses '/' hierarchy separators while Yosys flattens with '.'
+                    re_str += "[./]";
+                } else if (std::string(".+()[]{}^$|\\").find(c) != std::string::npos) {
+                    re_str += '\\';
+                    re_str += c;
+                } else {
+                    re_str += c;
+                }
             }
-        }
-        std::regex pat_re(re_str);
-        for (auto &cell : ctx->cells) {
-            const std::string &cname = cell.first.str(ctx);
-            if (cname.rfind("$nextpnr_", 0) == 0) {
-                continue;
+            if (append_yosys_ff_suffix) {
+                re_str += "(?:_(?:s[0-9]+|DFF[A-Z0-9]*_Q))?";
             }
-            if (std::regex_match(cname, pat_re)) {
-                matches.push_back(cell.second.get());
+            std::regex pat_re(re_str);
+            for (auto &cell : ctx->cells) {
+                const std::string &cname = cell.first.str(ctx);
+                if (cname.rfind("$nextpnr_", 0) == 0) {
+                    continue;
+                }
+                if (std::regex_match(cname, pat_re)) {
+                    matches.push_back(cell.second.get());
+                }
             }
+        };
+        match_regex(pattern, false);
+        // Synplify CST constraints often suffix FF names with `_s1` while Yosys uses `_DFF*_Q`.
+        static const std::regex syn_suffix_re("^(.*)_s[0-9]+$");
+        std::smatch syn_match;
+        if (matches.empty() && std::regex_match(pattern, syn_match, syn_suffix_re)) {
+            match_regex(syn_match[1].str(), true);
         }
         return matches;
     }
