@@ -514,6 +514,11 @@ created_tiletypes = {}
 
 # get timing class by wire name
 def get_tm_class(db: chipdb, wire: str):
+    if wire not in db.wire_delay:
+        if wire == 'HCLKMUX1':
+            return db.wire_delay.get('HCLKMUX0', 'HclkHbrgMux')
+        if wire.startswith('HCLK') and '_BANK_OUT' in wire:
+            return db.wire_delay.get('LWSPINETL1', 'ISB')
     assert wire in db.wire_delay, f"Unknown timing class for {wire}"
     return db.wire_delay[wire]
 

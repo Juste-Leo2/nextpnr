@@ -636,7 +636,8 @@ void GowinImpl::place_constrained_hclk_cells()
     if (chip_has_pll_hclk) {
         // gather free PLL bels
         for (auto bel : ctx->getBels()) {
-            if (ctx->getBelType(bel).in(id_rPLL, id_PLLVR) && !ctx->getBoundBelCell(bel)) {
+            if (ctx->getBelType(bel).in(id_rPLL, id_PLLVR) && !ctx->getBoundBelCell(bel) &&
+                ctx->isValidBelForCellType(ctx->getBelType(bel), bel)) {
                 free_pll_bels.insert(bel);
             }
         }
@@ -1195,6 +1196,13 @@ bool GowinImpl::isValidBelForCellType(IdString cell_type, BelId bel) const
     }
     if (bel_type == id_VCC) {
         return cell_type == id_GOWIN_VCC;
+    }
+    if (bel_type == id_rPLL && cell_type == id_rPLL) {
+        // GW2AR-18C (QFN88) rejects row-9 PLL_L[0]/PLL_R[0] (Gowin CT1130), unlike GW2A-18C (PBGA256).
+        if (partno.str(ctx).rfind("GW2AR-", 0) == 0 && ctx->getBelLocation(bel).y == 9) {
+            return false;
+        }
+        return true;
     }
     return (bel_type == cell_type);
 }

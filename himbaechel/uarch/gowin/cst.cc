@@ -301,7 +301,8 @@ struct GowinCstReader
                     int half_x = ctx->getGridDimX() / 2;
                     std::vector<BelId> pll_bels;
                     for (BelId bel : ctx->getBels()) {
-                        if (!ctx->getBelType(bel).in(id_rPLL, id_PLLVR, id_PLLA)) {
+                        if (!ctx->getBelType(bel).in(id_rPLL, id_PLLVR, id_PLLA) ||
+                            !ctx->isValidBelForCellType(ctx->getBelType(bel), bel)) {
                             continue;
                         }
                         Loc loc = ctx->getBelLocation(bel);

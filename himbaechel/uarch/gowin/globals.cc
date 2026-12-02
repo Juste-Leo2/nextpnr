@@ -82,8 +82,9 @@ struct GowinGlobalRouter
         bool res;
         if (src == src_wire && (src_type == id_PLL_O || (!src_is_outpin))) {
             bool dst_is_spine = dst_name.str(ctx).rfind("SPINE", 0) == 0;
+            bool dst_is_hclk_in = dst_type == id_HCLK && dst_name.str(ctx).rfind("HCLK_IN", 0) == 0;
             bool src_is_gate = gwu.wire_is_clock_gate(src);
-            res = (src_valid && (dst_is_spine || dst_type == id_PLL_O)) || (src_is_gate && dst_valid);
+            res = (src_valid && (dst_is_spine || dst_type == id_PLL_O || dst_is_hclk_in)) || (src_is_gate && dst_valid);
         } else {
             res = (src_valid && dst_valid) || (src_valid && is_local(dst_type)) || (is_local(src_type) && dst_valid);
         }
