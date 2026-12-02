@@ -550,9 +550,23 @@ def create_reuse_wire(tt: TileType, name: str, wire_type: str="", const_value: s
 
 def create_global_nodes(chip: Chip, db: chipdb):
     ### add nodes from the apicula db """
+    # Work around wirenames.py pre-5A ID 1001..1008 collision (HCLKMUX1 / HCLK*_BANK_OUT* -> LWSPINETL0..7)
+    lw_hclk_extra = {}
+    lw_hclk_map = {
+        'HCLK2_BANK_OUT0': 'LWSPINETL5',
+    }
+    for y in range(db.rows):
+        for x in range(db.cols):
+            cp = db[y, x].clock_pips
+            if 'HCLKMUX0' in cp and 'LWSPINETL0' in cp:
+                for nname, lwname in lw_hclk_map.items():
+                    lw_hclk_extra.setdefault(nname, set()).add((y, x, lwname))
+
     global_nodes = {}
     for node_name, node_hdr in db.nodes.items():
         wire_type, node = node_hdr
+        if node_name in lw_hclk_extra:
+            node = set(node) | lw_hclk_extra[node_name]
         if len(node) < 2:
             continue
         # The node is a set, whose order depends on the string hash. Sort it so
