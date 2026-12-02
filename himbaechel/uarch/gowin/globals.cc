@@ -178,13 +178,14 @@ struct GowinGlobalRouter
         // Wire -> upstream pip
         dict<WireId, PipId> backtrace;
 
-        if (src == dst) {
+        if (src == dst || ctx->getBoundWireNet(dst) == net) {
             // Nothing more to do
             return true;
         }
 
         visit.push(dst);
         backtrace[dst] = PipId();
+        WireId hit_wire = WireId();
 
         int iter = 0;
 
@@ -214,8 +215,9 @@ struct GowinGlobalRouter
                 // Add to the queue
                 visit.push(prev);
                 backtrace[prev] = pip;
-                // Check if we are done yet
-                if (prev == src) {
+                // Stop as soon as we reach the driver or an already-routed HCLK branch of this net.
+                if (prev == src || (ctx->getWireType(prev) == id_HCLK && ctx->getBoundWireNet(prev) == net)) {
+                    hit_wire = prev;
                     goto done;
                 }
             }
@@ -225,8 +227,8 @@ struct GowinGlobalRouter
             }
         }
 
-        if (backtrace.count(src)) {
-            WireId cursor = src;
+        if (hit_wire != WireId()) {
+            WireId cursor = hit_wire;
             std::vector<PipId> pips;
             // Create a list of pips on the routed path
             while (true) {
@@ -285,8 +287,18 @@ struct GowinGlobalRouter
             ctx->bindWire(src, net, STRENGTH_LOCKED);
         }
 
-        RouteResult routed = NOT_ROUTED;
+        std::vector<PortRef> ordered_users;
+        ordered_users.reserve(net->users.entries());
         for (auto usr : net->users) {
+            ordered_users.push_back(usr);
+        }
+        // Route IOLOGIC sinks before DQS so DQS joins the already-chosen HCLK_OUT branch of its byte lane.
+        std::stable_partition(ordered_users.begin(), ordered_users.end(), [&](const PortRef &usr) {
+            return usr.cell != nullptr && usr.cell->type != id_DQS;
+        });
+
+        RouteResult routed = NOT_ROUTED;
+        for (auto usr : ordered_users) {
             WireId dst = ctx->getNetinfoSinkWire(net, usr, 0);
             if (dst == WireId()) {
                 log_error("Net '%s' has an invalid sink port %s.%s\n", ctx->nameOf(net), ctx->nameOf(usr.cell),
@@ -895,7 +907,14 @@ struct GowinGlobalRouter
                          ni->driver.port.c_str(ctx));
             }
             int far_sink_cnt = 0;
+            bool drives_iologic = false;
             for (auto sink : ni->users) {
+                if (sink.cell->bel != BelId() &&
+                    ctx->getBelType(sink.cell->bel).in(id_IOLOGICO, id_IOLOGICI, id_IOLOGIC, id_DQS)) {
+                    // Keep IOLOGIC/DQS resets on timing-driven general routing to avoid segmented clock/reset skew.
+                    drives_iologic = true;
+                    break;
+                }
                 Loc sink_loc = get_port_loc(sink);
                 if (ctx->debug) {
                     log_info("      sink:(%d, %d) %s\n", sink_loc.y, sink_loc.x, sink.port.c_str(ctx));
@@ -904,7 +923,7 @@ struct GowinGlobalRouter
                     ++far_sink_cnt;
                 }
             }
-            if (far_sink_cnt > 10) {
+            if (!drives_iologic && far_sink_cnt > 10) {
                 if (ctx->debug) {
                     log_info("    far sinks:%d, net is selected for processing.\n", far_sink_cnt);
                 }
