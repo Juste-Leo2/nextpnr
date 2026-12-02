@@ -2166,6 +2166,47 @@ def create_timing_info(chip: Chip, db: chipdb.Device):
                         dp.add_setup_hold("CLKB", sig, ClockEdge.RISING, group_to_timingvalue(arc[f"clkb_{sig.lower()}_set"]), group_to_timingvalue(arc[f"clkb_{sig.lower()}_hold"]))
 
 
+            elif group == "iddroddr":
+                if all(k in arc for k in ("clk_oposs", "clk_oposh", "tclk_tss", "tclk_tsh",
+                                          "oclk_srs_n_a", "oclk_srh_n_a", "iclk_q0",
+                                          "clk_ces_p", "clk_ceh_p", "iclk_srs_a_n", "iclk_srh_a_n")):
+                    d_set = group_to_timingvalue(arc["clk_oposs"])
+                    d_hold = group_to_timingvalue(arc["clk_oposh"])
+                    tx_set = group_to_timingvalue(arc["tclk_tss"])
+                    tx_hold = group_to_timingvalue(arc["tclk_tsh"])
+                    orst_set = group_to_timingvalue(arc["oclk_srs_n_a"])
+                    orst_hold = group_to_timingvalue(arc["oclk_srh_n_a"])
+                    irst_set = group_to_timingvalue(arc["iclk_srs_a_n"])
+                    irst_hold = group_to_timingvalue(arc["iclk_srh_a_n"])
+                    iq_dly = group_to_timingvalue(arc["iclk_q0"])
+                    ce_set = group_to_timingvalue(arc["clk_ces_p"])
+                    ce_hold = group_to_timingvalue(arc["clk_ceh_p"])
+
+                    for oser_type, d_width, tx_width in (("OSER8", 8, 4), ("OSER8_MEM", 8, 4), ("OSER4", 4, 2)):
+                        oser = tmg.add_cell_variant(speed, oser_type)
+                        for i in range(d_width):
+                            oser.add_setup_hold("PCLK", f"D{i}", ClockEdge.RISING, d_set, d_hold)
+                        for i in range(tx_width):
+                            oser.add_setup_hold("PCLK", f"TX{i}", ClockEdge.RISING, tx_set, tx_hold)
+                        oser.add_setup_hold("FCLK", "RESET", ClockEdge.FALLING, orst_set, orst_hold)
+
+                    for ides_type in ("IDES8", "IDES8_MEM", "IDES4"):
+                        ides = tmg.add_cell_variant(speed, ides_type)
+                        for i in range(16):
+                            ides.add_clock_out("PCLK", f"Q{i}", ClockEdge.RISING, iq_dly)
+                        ides.add_setup_hold("PCLK", "CALIB", ClockEdge.RISING, ce_set, ce_hold)
+                        ides.add_setup_hold("FCLK", "RESET", ClockEdge.FALLING, irst_set, irst_hold)
+
+                    dqs = tmg.add_cell_variant(speed, "DQS")
+                    for pin in ("HOLD", "RLOADN", "RMOVE", "RDIR", "WLOADN", "WMOVE",
+                                "RCLKSEL0", "RCLKSEL1", "RCLKSEL2",
+                                "READ0", "READ1", "READ2", "READ3",
+                                *(f"WSTEP{i}" for i in range(8)),
+                                *(f"DLLSTEP{i}" for i in range(8))):
+                        dqs.add_setup_hold("PCLK", pin, ClockEdge.RISING, ce_set, ce_hold)
+                    for pin in ("RVALID", "RBURST", "RPOINT0", "RPOINT1", "RPOINT2", "WPOINT0", "WPOINT1", "WPOINT2"):
+                        dqs.add_clock_out("PCLK", pin, ClockEdge.RISING, iq_dly)
+                    dqs.add_setup_hold("FCLK", "RESET", ClockEdge.FALLING, irst_set, irst_hold)
             elif group == "fanout":
                 pass # handled in "wire"
             elif group == "glbsrc":
