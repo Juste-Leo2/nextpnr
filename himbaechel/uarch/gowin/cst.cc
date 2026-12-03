@@ -258,9 +258,10 @@ struct GowinCstReader
                             log_info("Net %s not found\n", net.c_str(ctx));
                             continue;
                         }
-                        // if (!allocate_longwire(ni->second.get(), lw_idx)) {
-                        log_info("Can't use the long wires. The %s network will use normal routing.\n", net.c_str(ctx));
-                        //}
+                        ni->second->attrs[id_LONGWIRE] = Property(lw_idx);
+                        if (ctx->debug) {
+                            log_info("Mark net '%s' as LONGWIRE (%d)\n", net.c_str(ctx), lw_idx);
+                        }
                     } else {
                         auto ni = ctx->nets.find(net);
                         if (ni == ctx->nets.end()) {

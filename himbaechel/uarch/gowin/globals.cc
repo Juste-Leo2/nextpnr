@@ -21,7 +21,10 @@
 #include "nextpnr.h"
 #include "util.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <queue>
+#include <set>
 
 #define HIMBAECHEL_CONSTIDS "uarch/gowin/constids.inc"
 #include "himbaechel_constids.h"
@@ -246,8 +249,8 @@ struct GowinGlobalRouter
             // Bind pips until we hit already-bound routing
             for (PipId pip : pips) {
                 WireId dst = ctx->getPipDstWire(pip);
-                if (ctx->getBoundWireNet(dst) == net) {
-                    break;
+                if (ctx->getBoundPipNet(pip) == net || ctx->getBoundWireNet(dst) == net) {
+                    continue;
                 }
                 ctx->bindPip(pip, net, STRENGTH_LOCKED);
                 if (path != nullptr) {
@@ -1405,12 +1408,336 @@ struct GowinGlobalRouter
         }
     }
 
+    // Route GW2A-18C Long Wires (LW / BUFS[0..7])
+    PipId find_pip_from_wire(WireId dst, WireId src) const
+    {
+        if (dst == WireId() || src == WireId())
+            return PipId();
+        for (PipId pip : ctx->getPipsUphill(dst)) {
+            if (ctx->getPipSrcWire(pip) == src)
+                return pip;
+        }
+        return PipId();
+    }
+
+    int lw_tap_for_col(int x_sink, int ch) const
+    {
+        const int max_col = ctx->getGridDimX() - 1;
+        const int rem = (3 - (ch & 3)) & 3;
+        const int base = (x_sink / 4) * 4 + rem;
+        for (int off : {-4, 0, 4}) {
+            int tap_x = base + off;
+            if (tap_x < 0 || tap_x > max_col)
+                continue;
+            int min_x = tap_x > 3 ? tap_x - 1 : 0;
+            int max_x = std::min(max_col, tap_x + 2);
+            if (max_col - max_x == 1)
+                max_x = max_col;
+            if (min_x <= x_sink && x_sink <= max_x)
+                return tap_x;
+        }
+        return -1;
+    }
+
+    bool try_route_longwire_channel(NetInfo *ni, int ch)
+    {
+        if (ch < 0 || ch > 7)
+            return false;
+
+        if (ni->driver.cell == nullptr || ni->driver.cell->bel == BelId())
+            return false;
+        WireId src_wire = ctx->getNetinfoSourceWire(ni);
+        if (src_wire == WireId())
+            return false;
+        Loc drv_loc = ctx->getBelLocation(ni->driver.cell->bel);
+
+        WireId lwt_wire = ctx->getWireByName(
+                IdStringList::concat(ctx->idf("X%dY27", ch == 7 ? 26 : 27), ctx->idf("LWT%d", ch)));
+        WireId lwb_wire = ctx->getWireByName(
+                IdStringList::concat(ctx->idf("X%dY27", ch == 7 ? 29 : 28), ctx->idf("LWB%d", ch)));
+        if (lwt_wire == WireId() || lwb_wire == WireId())
+            return false;
+
+        const IdString ss_name = ch < 4 ? id_SS00 : id_SS40;
+        const IdString lbo_name = ch < 4 ? id_LBO0 : id_LBO1;
+
+        struct SinkTarget
+        {
+            WireId dst_wire;
+            WireId lbo_wire;
+        };
+        std::vector<SinkTarget> sink_targets;
+        bool need_top = false;
+        bool need_bot = false;
+        // Track unique (band, tap_x) and (y_sink, tap_x) hops
+        std::set<std::pair<int, int>> needed_taps;
+        std::set<std::tuple<int, int, int>> needed_lbos; // (band, tap_x, y_sink)
+
+        for (auto usr : ni->users) {
+            if (usr.cell == nullptr || usr.cell->bel == BelId())
+                return false;
+            Loc dst_loc = ctx->getBelLocation(usr.cell->bel);
+            WireId dst_wire = ctx->getNetinfoSinkWire(ni, usr, 0);
+            if (dst_wire == WireId())
+                continue;
+            if (ctx->getBoundWireNet(dst_wire) == ni)
+                continue;
+            if (ctx->getBoundWireNet(dst_wire) != nullptr)
+                return false;
+
+            int band = dst_loc.y <= 18 ? 0 : (dst_loc.y <= 36 ? 1 : 2);
+            if (band < 2)
+                need_top = true;
+            else
+                need_bot = true;
+
+            int tap_x = lw_tap_for_col(dst_loc.x, ch);
+            if (tap_x < 0)
+                return false;
+
+            needed_taps.insert({band, tap_x});
+            needed_lbos.insert({band, tap_x, dst_loc.y});
+            WireId lbo_wire =
+                    ctx->getWireByName(IdStringList::concat(ctx->idf("X%dY%d", tap_x, dst_loc.y), lbo_name));
+            if (lbo_wire == WireId())
+                return false;
+            sink_targets.push_back({dst_wire, lbo_wire});
+        }
+
+        if (sink_targets.empty())
+            return false;
+        if (need_top && !ctx->checkWireAvail(lwt_wire) && ctx->getBoundWireNet(lwt_wire) != ni)
+            return false;
+        if (need_bot && !ctx->checkWireAvail(lwb_wire) && ctx->getBoundWireNet(lwb_wire) != ni)
+            return false;
+
+        auto band_tap_info = [&](int band, int &y_tap, IdString &lt_top_name, WireId &lw_mux_wire) {
+            if (band == 0) {
+                y_tap = 0;
+                lt_top_name = ch < 4 ? id_LT02 : id_LT13;
+                lw_mux_wire = lwt_wire;
+            } else if (band == 1) {
+                y_tap = 18;
+                lt_top_name = ch < 4 ? id_LT00 : id_LT10;
+                lw_mux_wire = lwt_wire;
+            } else {
+                y_tap = 36;
+                lt_top_name = ch < 4 ? id_LT00 : id_LT10;
+                lw_mux_wire = lwb_wire;
+            }
+        };
+
+        std::vector<PipId> global_pips;
+        std::set<PipId> seen_pips;
+        auto queue_pip = [&](PipId pip) -> bool {
+            if (pip == PipId())
+                return false;
+            NetInfo *cur = ctx->getBoundPipNet(pip);
+            if (cur != nullptr && cur != ni)
+                return false;
+            WireId dst = ctx->getPipDstWire(pip);
+            NetInfo *cur_dst = ctx->getBoundWireNet(dst);
+            if (cur_dst != nullptr && cur_dst != ni)
+                return false;
+            if (seen_pips.insert(pip).second)
+                global_pips.push_back(pip);
+            return true;
+        };
+
+        // Pre-verify splitters, vertical column taps, and local LBO branch pips.
+        for (auto [band, tap_x] : needed_taps) {
+            int y_tap = 0;
+            IdString lt_top_name;
+            WireId lw_mux_wire;
+            band_tap_info(band, y_tap, lt_top_name, lw_mux_wire);
+
+            WireId tap_ss_wire = ctx->getWireByName(IdStringList::concat(ctx->idf("X%dY%d", tap_x, y_tap), ss_name));
+            PipId split_pip = find_pip_from_wire(tap_ss_wire, lw_mux_wire);
+            if (!queue_pip(split_pip))
+                return false;
+
+            WireId tap_lt_wire = ctx->getWireByName(IdStringList::concat(ctx->idf("X%dY%d", tap_x, y_tap), lt_top_name));
+            PipId tap_pip = find_pip_from_wire(tap_lt_wire, tap_ss_wire);
+            if (!queue_pip(tap_pip))
+                return false;
+        }
+        for (auto [band, tap_x, y_sink] : needed_lbos) {
+            int y_tap = 0;
+            IdString lt_top_name;
+            WireId lw_mux_wire;
+            band_tap_info(band, y_tap, lt_top_name, lw_mux_wire);
+
+            WireId tap_lt_wire = ctx->getWireByName(IdStringList::concat(ctx->idf("X%dY%d", tap_x, y_tap), lt_top_name));
+            WireId lbo_wire = ctx->getWireByName(IdStringList::concat(ctx->idf("X%dY%d", tap_x, y_sink), lbo_name));
+            PipId lbo_pip = find_pip_from_wire(lbo_wire, tap_lt_wire);
+            if (!queue_pip(lbo_pip))
+                return false;
+        }
+
+        // Rank compatible CLK2 gates by distance to driver.
+        struct GateCand
+        {
+            int dist;
+            WireId gate_wire;
+            PipId mux_top;
+            PipId mux_bot;
+        };
+        std::vector<GateCand> gates;
+        const int num_gates = gwu.get_lw_gates_count();
+        for (int i = 0; i < num_gates; i++) {
+            int gx, gy;
+            IdString wire_name, clk_name;
+            gwu.get_lw_gate(i, gx, gy, wire_name, clk_name);
+            WireId gate_wire = ctx->getWireByName(IdStringList::concat(ctx->idf("X%dY%d", gx, gy), wire_name));
+            if (gate_wire == WireId())
+                continue;
+            NetInfo *cur_gw = ctx->getBoundWireNet(gate_wire);
+            if (cur_gw != nullptr && cur_gw != ni)
+                continue;
+            PipId m_top = need_top ? find_pip_from_wire(lwt_wire, gate_wire) : PipId();
+            PipId m_bot = need_bot ? find_pip_from_wire(lwb_wire, gate_wire) : PipId();
+            if (need_top && (m_top == PipId() || (ctx->getBoundPipNet(m_top) != nullptr && ctx->getBoundPipNet(m_top) != ni)))
+                continue;
+            if (need_bot && (m_bot == PipId() || (ctx->getBoundPipNet(m_bot) != nullptr && ctx->getBoundPipNet(m_bot) != ni)))
+                continue;
+            int dist = std::abs(gx - drv_loc.x) + std::abs(gy - drv_loc.y);
+            gates.push_back({dist, gate_wire, m_top, m_bot});
+        }
+        std::sort(gates.begin(), gates.end(), [](const GateCand &a, const GateCand &b) { return a.dist < b.dist; });
+
+        std::vector<PipId> cand_pips;
+        std::vector<WireId> cand_wires;
+        auto rollback = [&]() {
+            for (auto it = cand_pips.rbegin(); it != cand_pips.rend(); ++it)
+                ctx->unbindPip(*it);
+            for (auto it = cand_wires.rbegin(); it != cand_wires.rend(); ++it)
+                ctx->unbindWire(*it);
+            cand_pips.clear();
+            cand_wires.clear();
+        };
+
+        auto local_gate_filter = [&](PipId pip, WireId) {
+            return clock_gate_wire_filter(pip) && !gwu.is_global_pip(pip) && segment_wire_filter(pip) &&
+                   dcs_input_filter(pip);
+        };
+        auto local_sink_filter = [&](PipId pip, WireId) {
+            return !gwu.is_global_pip(pip) && segment_wire_filter(pip) && dcs_input_filter(pip);
+        };
+
+        for (const GateCand &gc : gates) {
+            if (ctx->getBoundWireNet(src_wire) == nullptr) {
+                ctx->bindWire(src_wire, ni, STRENGTH_LOCKED);
+                cand_wires.push_back(src_wire);
+            } else if (ctx->getBoundWireNet(src_wire) != ni) {
+                rollback();
+                return false;
+            }
+
+            if (!backwards_bfs_route(ni, src_wire, gc.gate_wire, 100000, false, local_gate_filter, &cand_pips)) {
+                rollback();
+                continue;
+            }
+
+            bool ok = true;
+            if (need_top && !ctx->getBoundPipNet(gc.mux_top)) {
+                if (ctx->getBoundWireNet(lwt_wire) != nullptr && ctx->getBoundWireNet(lwt_wire) != ni)
+                    ok = false;
+                else {
+                    ctx->bindPip(gc.mux_top, ni, STRENGTH_LOCKED);
+                    cand_pips.push_back(gc.mux_top);
+                }
+            }
+            if (ok && need_bot && !ctx->getBoundPipNet(gc.mux_bot)) {
+                if (ctx->getBoundWireNet(lwb_wire) != nullptr && ctx->getBoundWireNet(lwb_wire) != ni)
+                    ok = false;
+                else {
+                    ctx->bindPip(gc.mux_bot, ni, STRENGTH_LOCKED);
+                    cand_pips.push_back(gc.mux_bot);
+                }
+            }
+            for (PipId pip : global_pips) {
+                if (!ok)
+                    break;
+                if (ctx->getBoundPipNet(pip) == ni)
+                    continue;
+                WireId dst = ctx->getPipDstWire(pip);
+                if (ctx->getBoundPipNet(pip) != nullptr ||
+                    (ctx->getBoundWireNet(dst) != nullptr && ctx->getBoundWireNet(dst) != ni)) {
+                    ok = false;
+                    break;
+                }
+                ctx->bindPip(pip, ni, STRENGTH_LOCKED);
+                cand_pips.push_back(pip);
+            }
+            for (const SinkTarget &st : sink_targets) {
+                if (!ok)
+                    break;
+                if (!backwards_bfs_route(ni, st.lbo_wire, st.dst_wire, 5000, false, local_sink_filter, &cand_pips)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                if (ctx->verbose) {
+                    log_info("    '%s' routed using LW ch%d via %s.\n", ctx->nameOf(ni), ch,
+                             ctx->nameOfWire(gc.gate_wire));
+                }
+                return true;
+            }
+            rollback();
+        }
+        return false;
+    }
+
+    bool route_longwire_net(NetInfo *ni, int forced_ch)
+    {
+        if (forced_ch >= 0 && forced_ch <= 7)
+            return try_route_longwire_channel(ni, forced_ch);
+
+        // Score channels according to local sink pin reachability on LB{ch}1:
+        // LB31 cannot drive CLK* directly; LB01..31,71 drive CE*/LSR* directly; LB41..71 drive X0* directly.
+        bool has_clk = false, has_ctl = false, has_logic = false;
+        for (auto usr : ni->users) {
+            if (usr.cell == nullptr || usr.cell->bel == BelId())
+                continue;
+            WireId dw = ctx->getNetinfoSinkWire(ni, usr, 0);
+            if (dw == WireId())
+                continue;
+            std::string wname = ctx->getWireName(dw)[1].str(ctx);
+            if (wname.rfind("CLK", 0) == 0)
+                has_clk = true;
+            else if (wname.rfind("LSR", 0) == 0 || wname.rfind("CE", 0) == 0)
+                has_ctl = true;
+            else
+                has_logic = true;
+        }
+        std::vector<std::pair<int, int>> ranked_chs;
+        for (int ch = 0; ch < 8; ch++) {
+            int score = 0;
+            if (has_clk && ch == 3)
+                score += 100;
+            if (has_ctl && ch >= 4 && ch <= 6)
+                score += 10;
+            if (has_logic && ch <= 3)
+                score += 5;
+            ranked_chs.push_back({score, ch});
+        }
+        std::stable_sort(ranked_chs.begin(), ranked_chs.end(),
+                         [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (auto [score, ch] : ranked_chs) {
+            (void)score;
+            if (try_route_longwire_channel(ni, ch))
+                return true;
+        }
+        return false;
+    }
+
     // Route all
     void run(void)
     {
         log_info("Routing globals...\n");
 
-        std::vector<IdString> dhcen_nets, dqce_nets, dcs_nets, buf_nets, clk_nets, seg_nets;
+        std::vector<IdString> dhcen_nets, dqce_nets, dcs_nets, buf_nets, clk_nets, lw_cst_nets, seg_nets;
 
         // Determining the priority of network routing
         for (auto &net : ctx->nets) {
@@ -1422,7 +1749,9 @@ struct GowinGlobalRouter
                 }
                 continue;
             }
-            if (gwu.driver_is_buf(ni->driver)) {
+            if (gwu.has_longwires() && ni->attrs.count(id_LONGWIRE)) {
+                lw_cst_nets.push_back(net.first);
+            } else if (gwu.driver_is_buf(ni->driver)) {
                 buf_nets.push_back(net.first);
             } else {
                 if (gwu.driver_is_clksrc(ni->driver)) {
@@ -1506,6 +1835,66 @@ struct GowinGlobalRouter
                     log_info("  will try to route it as a segmented network.\n");
                 }
                 seg_nets.push_back(net_name);
+            }
+        }
+
+        // Long wires (explicit BUFS/BUFS[0..7] first, then high-fanout auto candidates)
+        if (gwu.has_longwires()) {
+            std::stable_sort(lw_cst_nets.begin(), lw_cst_nets.end(), [&](IdString a, IdString b) {
+                int ca = ctx->nets.at(a)->attrs.at(id_LONGWIRE).as_int64();
+                int cb = ctx->nets.at(b)->attrs.at(id_LONGWIRE).as_int64();
+                return (ca >= 0) > (cb >= 0);
+            });
+            for (IdString net_name : lw_cst_nets) {
+                NetInfo *ni = ctx->nets.at(net_name).get();
+                int forced_ch = ni->attrs.at(id_LONGWIRE).as_int64();
+                if (!route_longwire_net(ni, forced_ch)) {
+                    log_warning("Can't route longwire net '%s' (BUFS%s). Falling back to normal routing.\n",
+                                ctx->nameOf(ni), forced_ch >= 0 ? ctx->idf("[%d]", forced_ch).c_str(ctx) : "");
+                    if (gwu.driver_is_clksrc(ni->driver)) {
+                        if (route_clk_net(ni) == NOT_ROUTED)
+                            seg_nets.push_back(net_name);
+                    } else {
+                        seg_nets.push_back(net_name);
+                    }
+                }
+            }
+
+            NetInfo *vcc_net = ctx->nets.at(ctx->id("$PACKER_VCC")).get();
+            NetInfo *vss_net = ctx->nets.at(ctx->id("$PACKER_GND")).get();
+            std::vector<std::pair<int, IdString>> auto_cands;
+            for (IdString net_name : seg_nets) {
+                NetInfo *ni = ctx->nets.at(net_name).get();
+                if (ni == vcc_net || ni == vss_net || ni->driver.cell == nullptr || ni->driver.cell->bel == BelId())
+                    continue;
+                int sinks_num = ni->users.entries();
+                if (sinks_num < 24)
+                    continue;
+                Loc src_loc = ctx->getBelLocation(ni->driver.cell->bel);
+                int far_sinks = 0;
+                for (auto usr : ni->users) {
+                    if (usr.cell == nullptr || usr.cell->bel == BelId())
+                        continue;
+                    Loc sloc = ctx->getBelLocation(usr.cell->bel);
+                    if (std::abs(sloc.x - src_loc.x) > 4 || std::abs(sloc.y - src_loc.y) > 4)
+                        ++far_sinks;
+                }
+                if (sinks_num > 50 || far_sinks >= 12)
+                    auto_cands.push_back({sinks_num, net_name});
+            }
+            std::stable_sort(auto_cands.begin(), auto_cands.end(),
+                             [](const auto &a, const auto &b) { return a.first > b.first; });
+            pool<IdString> lw_routed;
+            for (auto [sinks_num, net_name] : auto_cands) {
+                (void)sinks_num;
+                NetInfo *ni = ctx->nets.at(net_name).get();
+                if (route_longwire_net(ni, -1))
+                    lw_routed.insert(net_name);
+            }
+            if (!lw_routed.empty()) {
+                seg_nets.erase(std::remove_if(seg_nets.begin(), seg_nets.end(),
+                                              [&](IdString n) { return lw_routed.count(n) != 0; }),
+                               seg_nets.end());
             }
         }
 
