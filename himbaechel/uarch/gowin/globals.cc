@@ -686,7 +686,7 @@ struct GowinGlobalRouter
     };
     // Step 0: route LBx1 -> sinks
     SegmentRouteResult route_segmented_step0(NetInfo *ni, Loc dst_loc, WireId dst_wire, int s_idx, int s_x,
-                                             std::vector<PipId> &bound_pips)
+                                             const pool<WireId> &reserved_bel_wires, std::vector<PipId> &bound_pips)
     {
         bool routed = false;
 
@@ -709,7 +709,12 @@ struct GowinGlobalRouter
             return SEG_ROUTED_TO_ANOTHER_SEGMENT;
         }
         routed = backwards_bfs_route(
-                ni, lbo_wire, dst_wire, 1000000, false, [&](PipId pip, WireId src) { return true; }, &bound_pips);
+                ni, lbo_wire, dst_wire, 1000000, false,
+                [&](PipId pip, WireId src) {
+                    WireId prev = ctx->getPipSrcWire(pip);
+                    return prev == src || !reserved_bel_wires.count(prev);
+                },
+                &bound_pips);
         return routed ? SEG_ROUTED : SEG_ROUTED_TO_ANOTHER_SEGMENT;
     }
 
@@ -781,7 +786,8 @@ struct GowinGlobalRouter
     }
 
     // Step 3: route src -> gate wires
-    SegmentRouteResult route_segmented_step3(NetInfo *ni, pool<WireId> gate_wires, std::vector<PipId> &bound_pips,
+    SegmentRouteResult route_segmented_step3(NetInfo *ni, pool<WireId> gate_wires,
+                                             const pool<WireId> &reserved_bel_wires, std::vector<PipId> &bound_pips,
                                              pool<WireId> &bound_wires)
     {
         bool routed = false;
@@ -801,7 +807,11 @@ struct GowinGlobalRouter
             }
             routed = backwards_bfs_route(
                     gate_ni, src_wire, gatewire, 1000000, false,
-                    [&](PipId pip, WireId src) { return dcs_input_filter(pip) && !gwu.is_global_pip(pip); },
+                    [&](PipId pip, WireId src) {
+                        WireId prev = ctx->getPipSrcWire(pip);
+                        return (prev == src || !reserved_bel_wires.count(prev)) && dcs_input_filter(pip) &&
+                               !gwu.is_global_pip(pip);
+                    },
                     &gate_bound_pips);
             if (routed) {
                 // bind src
@@ -825,6 +835,13 @@ struct GowinGlobalRouter
                 ctx->unbindWire(wire);
                 ctx->bindWire(wire, ni, STRENGTH_LOCKED);
                 bound_wires.insert(wire);
+            }
+        } else {
+            for (PipId pip : gate_bound_pips) {
+                ctx->unbindPip(pip);
+            }
+            for (WireId wire : gate_bound_wires) {
+                ctx->unbindWire(wire);
             }
         }
 
@@ -1034,12 +1051,40 @@ struct GowinGlobalRouter
             sorted_nets.insert(std::make_pair(-selected_nets.at(net_seg.first).segs.size(), net_seg.first));
         }
 
+        // Protect BEL pin wires of placed cells so segmented routing never steals dedicated cell inputs/outputs.
+        pool<WireId> reserved_bel_wires;
+        for (auto &net_pair : ctx->nets) {
+            NetInfo *net_i = net_pair.second.get();
+            if (net_i->driver.cell != nullptr && net_i->driver.cell->bel != BelId()) {
+                WireId w = ctx->getNetinfoSourceWire(net_i);
+                if (w != WireId()) {
+                    reserved_bel_wires.insert(w);
+                }
+            }
+            for (auto &usr : net_i->users) {
+                if (usr.cell == nullptr || usr.cell->bel == BelId()) {
+                    continue;
+                }
+                for (WireId w : ctx->getNetinfoSinkWires(net_i, usr)) {
+                    if (w != WireId()) {
+                        reserved_bel_wires.insert(w);
+                    }
+                }
+            }
+        }
+
         // Now that we have all the segments for the networks we need to
         // decide which end of the segment (upper or lower) to use
         // depending on the distance to the network source.
         // This is critical because the signal in a segment can propagate
         // from bottom to top or top to bottom and you need to know exactly
         // which end to isolate.
+        auto is_gate_usable = [&](WireId w) {
+            return w != WireId() && ctx->checkWireAvail(w) && !reserved_bel_wires.count(w);
+        };
+        auto pick_gate_wire = [&](WireId w0, WireId w1) {
+            return is_gate_usable(w0) ? w0 : (is_gate_usable(w1) ? w1 : WireId());
+        };
         for (auto const &net_seg : sorted_nets) {
             IdString net = net_seg.second;
             NetInfo *ni = ctx->nets.at(net).get();
@@ -1048,6 +1093,7 @@ struct GowinGlobalRouter
                 log_info("net:%s, src:(%d, %d)\n", ctx->nameOf(ni), src_loc.y, src_loc.x);
             }
             std::string wires_to_isolate;
+            std::vector<int> valid_segs;
             for (int s_i : selected_nets.at(net).segs) {
                 // distances to net source
                 Loc top_loc, bottom_loc;
@@ -1060,44 +1106,45 @@ struct GowinGlobalRouter
                 }
                 // By selecting the top or bottom end we also select a pair of
                 // gate wires to use.
-                WireId tb_wire, gate_wire, top_seg_wire, bottom_seg_wire, wire_to_isolate;
+                WireId top_seg_wire, bottom_seg_wire;
                 gwu.get_segment_wires(s_i, top_seg_wire, bottom_seg_wire);
-                tb_wire = top_seg_wire;
+                WireId top_g0, top_g1, bot_g0, bot_g1;
+                gwu.get_segment_top_gate_wires(s_i, top_g0, top_g1);
+                gwu.get_segment_bottom_gate_wires(s_i, bot_g0, bot_g1);
+                WireId top_gate = (top_seg_wire != WireId() && ctx->checkWireAvail(top_seg_wire))
+                                          ? pick_gate_wire(top_g0, top_g1)
+                                          : WireId();
+                WireId bot_gate = (bottom_seg_wire != WireId() && ctx->checkWireAvail(bottom_seg_wire))
+                                          ? pick_gate_wire(bot_g0, bot_g1)
+                                          : WireId();
+
+                WireId tb_wire, gate_wire, wire_to_isolate;
                 if (top_to_src <= bottom_to_src) {
-                    WireId gate_wire1;
-                    gwu.get_segment_top_gate_wires(s_i, gate_wire, gate_wire1);
-                    if (gate_wire == WireId()) {
-                        gate_wire = gate_wire1;
-                    }
-                    if (gate_wire == WireId()) {
-                        // This segment has no top gate wires, so we use one of the bottom ones.
-                        gwu.get_segment_bottom_gate_wires(s_i, gate_wire, gate_wire1);
-                        if (gate_wire == WireId()) {
-                            gate_wire = gate_wire1;
-                        }
+                    if (top_gate != WireId()) {
+                        tb_wire = top_seg_wire;
+                        gate_wire = top_gate;
+                    } else if (bot_gate != WireId()) {
                         tb_wire = bottom_seg_wire;
+                        gate_wire = bot_gate;
                         wire_to_isolate = top_seg_wire;
-                        NPNR_ASSERT(gate_wire != WireId()); // Completely isolated segment. The chip base is damaged.
                     }
                 } else {
-                    WireId gate_wire1;
-                    tb_wire = bottom_seg_wire;
-                    wire_to_isolate = top_seg_wire;
-                    gwu.get_segment_bottom_gate_wires(s_i, gate_wire, gate_wire1);
-                    if (gate_wire == WireId()) {
-                        gate_wire = gate_wire1;
-                    }
-                    if (gate_wire == WireId()) {
-                        // This segment has no top gate wires, so we use one of the bottom ones.
-                        gwu.get_segment_top_gate_wires(s_i, gate_wire, gate_wire1);
-                        if (gate_wire == WireId()) {
-                            gate_wire = gate_wire1;
-                        }
+                    if (bot_gate != WireId()) {
+                        tb_wire = bottom_seg_wire;
+                        gate_wire = bot_gate;
+                        wire_to_isolate = top_seg_wire;
+                    } else if (top_gate != WireId()) {
                         tb_wire = top_seg_wire;
-                        wire_to_isolate = WireId();
-                        NPNR_ASSERT(gate_wire != WireId()); // Completely isolated segment. The chip base is damaged.
+                        gate_wire = top_gate;
                     }
                 }
+                if (gate_wire == WireId()) {
+                    if (ctx->verbose || ctx->debug) {
+                        log_info("  skipping segment %d for net %s: no free gate wire.\n", s_i, ctx->nameOf(ni));
+                    }
+                    continue;
+                }
+                valid_segs.push_back(s_i);
                 selected_nets.at(net).tb_wires[s_i] = tb_wire;
                 selected_nets.at(net).gate_wires[s_i] = gate_wire;
                 // store used wires for gowin_pack
@@ -1108,6 +1155,10 @@ struct GowinGlobalRouter
                 if (ctx->debug) {
                     log_info("    wire:%s, gate wire:%s\n", ctx->nameOfWire(tb_wire), ctx->nameOfWire(gate_wire));
                 }
+            }
+            selected_nets.at(net).segs = std::move(valid_segs);
+            if (selected_nets.at(net).segs.empty()) {
+                continue;
             }
             // Laying out a route for the network.
             std::vector<PipId> bound_pips;
@@ -1149,7 +1200,7 @@ struct GowinGlobalRouter
                     gate_wires.insert(dst_wire);
                 } else {
                     // Step 0: LBx1 -> dest
-                    routed = route_segmented_step0(ni, dst_loc, dst_wire, s_idx, s_x, bound_pips);
+                    routed = route_segmented_step0(ni, dst_loc, dst_wire, s_idx, s_x, reserved_bel_wires, bound_pips);
                     if (routed == SEG_NOT_ROUTED) {
                         break;
                     }
@@ -1174,7 +1225,7 @@ struct GowinGlobalRouter
                 }
             }
             // Step 3: src -> gate wire
-            routed = route_segmented_step3(ni, gate_wires, bound_pips, bound_wires);
+            routed = route_segmented_step3(ni, gate_wires, reserved_bel_wires, bound_pips, bound_wires);
             if (routed == SEG_NOT_ROUTED) {
                 if (ctx->verbose || ctx->debug) {
                     log_warning("Can't route net %s using segments.\n", ctx->nameOf(ni));
