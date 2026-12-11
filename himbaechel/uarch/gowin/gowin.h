@@ -107,6 +107,12 @@ inline bool is_userflash(const CellInfo *cell) { return type_is_userflash(cell->
 inline bool type_is_pll(IdString cell_type) { return cell_type.in(id_rPLL, id_PLLVR); }
 inline bool is_pll(const CellInfo *cell) { return type_is_pll(cell->type); }
 
+// Return true if a cell is a DLL or DQS
+inline bool type_is_dll(IdString cell_type) { return cell_type == id_DLL; }
+inline bool is_dll(const CellInfo *cell) { return type_is_dll(cell->type); }
+inline bool type_is_dqs(IdString cell_type) { return cell_type == id_DQS; }
+inline bool is_dqs(const CellInfo *cell) { return type_is_dqs(cell->type); }
+
 // Return true if a cell is a ADC
 inline bool type_is_adc(IdString cell_type) { return cell_type.in(id_ADC); }
 inline bool is_adc(const CellInfo *cell) { return type_is_adc(cell->type); }
@@ -160,6 +166,12 @@ NPNR_PACKED_STRUCT(struct Spine_bel_POD {
 NPNR_PACKED_STRUCT(struct Io_dlldly_bel_POD {
     int32_t io;
     int32_t dlldly;
+});
+
+NPNR_PACKED_STRUCT(struct Io_dqs_bel_POD {
+    int32_t io;
+    int32_t dqs;
+    int32_t dll;
 });
 
 NPNR_PACKED_STRUCT(struct Wire_bel_POD {
@@ -229,6 +241,7 @@ NPNR_PACKED_STRUCT(struct Extra_chip_data_POD {
     RelSlice<Spine_bel_POD> dcs_bels;
     RelSlice<Wire_bel_POD> dhcen_bels;
     RelSlice<Io_dlldly_bel_POD> io_dlldly_bels;
+    RelSlice<Io_dqs_bel_POD> io_dqs_bels;
     RelSlice<Segment_POD> segments;
     RelSlice<SpineSelectWire_POD> spine_select_wires_top;
     RelSlice<SpineSelectWire_POD> spine_select_wires_bottom;
@@ -301,6 +314,8 @@ enum
     MIPIIBUF_Z = 302,
 
     DLLDLY_Z = 303, // : 305 reserve for 2 DLLDLYs
+    DLL_Z = 305,
+    DQS_Z = 306,
 
     PINCFG_Z = 400,
 
