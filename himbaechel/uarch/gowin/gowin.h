@@ -230,7 +230,15 @@ NPNR_PACKED_STRUCT(struct HclkDiv2_POD {
     int16_t z;
 });
 
-NPNR_PACKED_STRUCT(struct Extra_package_data_POD { RelSlice<Constraint_POD> cst; });
+NPNR_PACKED_STRUCT(struct Tile_loc_POD {
+    int16_t x;
+    int16_t y;
+});
+
+NPNR_PACKED_STRUCT(struct Extra_package_data_POD {
+    RelSlice<Constraint_POD> cst;
+    RelSlice<Tile_loc_POD> disabled_plls;
+});
 
 NPNR_PACKED_STRUCT(struct Extra_chip_data_POD {
     int32_t chip_flags;
