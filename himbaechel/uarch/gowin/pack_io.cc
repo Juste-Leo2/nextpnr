@@ -519,9 +519,58 @@ void GowinPacker::pack_diff_iobs(void)
 {
     log_info("Pack diff IOBs...\n");
     std::vector<IdString> cells_to_remove, nets_to_remove;
+    std::vector<std::unique_ptr<CellInfo>> new_cells;
 
     for (auto &cell : ctx->cells) {
         CellInfo &ci = *cell.second;
+        if (is_io(&ci) && ci.attrs.count(id_DIFF_N_BEL)) {
+            std::string bel_n_str = ci.attrs.at(id_DIFF_N_BEL).as_string();
+            BelId bel_n = ctx->getBelByNameStr(bel_n_str);
+            if (bel_n == BelId()) {
+                log_error("Differential companion BEL '%s' for %s not found\n", bel_n_str.c_str(), ctx->nameOf(&ci));
+            }
+            if (!ctx->checkBelAvail(bel_n)) {
+                log_error("Can't place differential companion for %s at %s because it's already taken by %s\n",
+                          ctx->nameOf(&ci), ctx->nameOfBel(bel_n), ctx->nameOf(ctx->getBoundBelCell(bel_n)));
+            }
+            bool is_true_lvds = ci.attrs.count(ctx->id("&IO_TYPE=LVDS25")) != 0;
+            IdString diff_type;
+            if (ci.type == id_OBUF) {
+                diff_type = is_true_lvds ? id_TLVDS_OBUF : id_ELVDS_OBUF;
+            } else if (ci.type == id_IOBUF) {
+                diff_type = is_true_lvds ? id_TLVDS_IOBUF : id_ELVDS_IOBUF;
+            } else if (ci.type == id_IBUF) {
+                diff_type = is_true_lvds ? id_TLVDS_IBUF : id_ELVDS_IBUF;
+            } else if (ci.type == id_TBUF) {
+                diff_type = is_true_lvds ? id_TLVDS_TBUF : id_ELVDS_TBUF;
+            } else {
+                log_error("Differential pin pair on %s (%s) is not supported\n", ctx->nameOf(&ci), ci.type.c_str(ctx));
+            }
+
+            std::unique_ptr<CellInfo> iob_n = gwu.create_cell(gwu.create_aux_name(ci.name, 1, "_diff_n$"), ci.type);
+            for (const auto &attr : ci.attrs) {
+                if (!attr.first.str(ctx).empty() && attr.first.str(ctx)[0] == '&') {
+                    iob_n->setAttr(attr.first, attr.second);
+                }
+            }
+            for (const auto &param : ci.params) {
+                if (param.first.str(ctx).rfind("NET_", 0) == 0) {
+                    iob_n->setParam(param.first, param.second);
+                }
+            }
+            ctx->bindBel(bel_n, iob_n.get(), PlaceStrength::STRENGTH_LOCKED);
+            Loc loc_n = ctx->getBelLocation(bel_n);
+            if (loc_n.y == ctx->getGridDimY() - 1) {
+                config_bottom_row(*iob_n, loc_n);
+            }
+            ci.setParam(id_DIFF, std::string("P"));
+            ci.setParam(id_DIFF_TYPE, diff_type.str(ctx));
+            iob_n->setParam(id_DIFF, std::string("N"));
+            iob_n->setParam(id_DIFF_TYPE, diff_type.str(ctx));
+            ci.unsetAttr(id_DIFF_N_BEL);
+            new_cells.push_back(std::move(iob_n));
+            continue;
+        }
         if (!is_diffio(&ci)) {
             continue;
         }
@@ -536,6 +585,9 @@ void GowinPacker::pack_diff_iobs(void)
         switch_diff_ports(ci, pn_cells, nets_to_remove);
     }
 
+    for (auto &ncell : new_cells) {
+        ctx->cells[ncell->name] = std::move(ncell);
+    }
     for (auto cell : cells_to_remove) {
         ctx->cells.erase(cell);
     }

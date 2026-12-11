@@ -72,6 +72,28 @@ struct GowinCstReader
         return BelId();
     }
 
+    void resolvePinBel(const std::string &pin_str, const std::regex &iobelre, IdStringList &out_bel)
+    {
+        std::smatch match_pinloc;
+        IdString pinname = ctx->id(pin_str);
+        const PadInfoPOD *belname =
+                pinLookup(ctx->package_info->pads.get(), ctx->package_info->pads.ssize(), pinname);
+        if (belname != nullptr) {
+            out_bel = IdStringList::concat(IdString(belname->tile), IdString(belname->bel));
+            return;
+        }
+        if (std::regex_match(pin_str, match_pinloc, iobelre)) {
+            Loc loc = getLoc(match_pinloc, ctx->getGridDimX(), ctx->getGridDimY());
+            BelId bel = ctx->getBelByLocation(loc);
+            if (bel == BelId()) {
+                log_error("Pin %s not found (TRBL style).\n", pinname.c_str(ctx));
+            }
+            out_bel = IdStringList::parse(ctx, ctx->nameOfBel(bel));
+            return;
+        }
+        log_error("Pin %s not found (pin# style)\n", pinname.c_str(ctx));
+    }
+
     bool run(void)
     {
         pool<std::pair<IdString, IdStringList>> constrained_cells;
@@ -97,7 +119,7 @@ struct GowinCstReader
                     std::regex("INS_LOC +\"([^\"]+)\" +(TOP|RIGHT|BOTTOM|LEFT)SIDE\\[([0,1])\\] *;*[\\s\\S]*");
             std::regex clockre = std::regex("CLOCK_LOC +\"([^\"]+)\" +BUF([GS])(\\[([0-7])\\])?[^;]*;.*[\\s\\S]*");
             std::regex adcre = std::regex("USE_ADC_SRC +bus([0-9]) +IO([TRBL])([0-9]+) *;.*[\\s\\S]*");
-            std::smatch match, match_attr, match_pinloc;
+            std::smatch match, match_attr;
             std::string line, pinlines[2];
             std::vector<IdStringList> constrained_clkdivs;
             enum
@@ -198,54 +220,38 @@ struct GowinCstReader
                         ni->second->attrs[id_CLOCK] = Property(std::string("YES"));
                     }
                 } break;
-                case ioloc: { // IO_LOC name pin
-                    int nb_iter = 1;
-                    CellInfo *io_cells[2] = {ci, nullptr};
-
-                    // Prepare pinlines (default: one Pin, one LOC).
+                case ioloc: { // IO_LOC name pin[, pin_n]
                     pinlines[0] = match[2];
 
-                    // Differential case: one Pin (_p), two LOCs separated by a ','
                     if (match[3].length() > 0) {
-                        nb_iter++;
-                        // Uses second pin after removing ','
-                        pinlines[1] = std::regex_replace(match[3].str(), std::regex("^,"), "");
-
-                        // Replaces _p with _n in the name of the cell found for the _p pin, so a
-                        // singleton vector X_p[0] pairs with X_n.
-                        std::string tmp = std::regex_replace(ci->name.str(ctx), std::regex("_p$"), "_n");
-
-                        io_cells[1] = ctx->getCellForPinConstraint(tmp);
-                        if (io_cells[1] == nullptr) {
-                            log_info("Cell %s not found\n", tmp.c_str());
-                            continue;
+                        pinlines[1] = std::regex_replace(match[3].str(), std::regex("^, *"), "");
+                        CellInfo *n_cell = nullptr;
+                        if (std::regex_search(ci->name.str(ctx), std::regex("_p$"))) {
+                            std::string tmp = std::regex_replace(ci->name.str(ctx), std::regex("_p$"), "_n");
+                            n_cell = ctx->getCellForPinConstraint(tmp);
                         }
-                    }
-
-                    for (int iter = 0; iter < nb_iter; iter++) {
-                        IdString pinname = ctx->id(pinlines[iter]);
-                        CellInfo *io_cell = io_cells[iter];
-
-                        const PadInfoPOD *belname =
-                                pinLookup(ctx->package_info->pads.get(), ctx->package_info->pads.ssize(), pinname);
-                        if (belname != nullptr) {
-                            IdStringList bel = IdStringList::concat(IdString(belname->tile), IdString(belname->bel));
-                            io_cell->setAttr(IdString(ID_BEL), bel.str(ctx));
-                            debug_cell(io_cell->name, bel);
-                        } else {
-                            if (std::regex_match(pinlines[iter], match_pinloc, iobelre)) {
-                                // may be it's IOx#[AB] style?
-                                Loc loc = getLoc(match_pinloc, ctx->getGridDimX(), ctx->getGridDimY());
-                                BelId bel = ctx->getBelByLocation(loc);
-                                if (bel == BelId()) {
-                                    log_error("Pin %s not found (TRBL style). \n", pinlines[iter].c_str());
-                                }
-                                io_cell->setAttr(IdString(ID_BEL), std::string(ctx->nameOfBel(bel)));
-                                debug_cell(io_cell->name, ctx->getBelName(bel));
-                            } else {
-                                log_error("Pin %s not found (pin# style)\n", pinname.c_str(ctx));
+                        if (n_cell != nullptr) {
+                            CellInfo *io_cells[2] = {ci, n_cell};
+                            for (int iter = 0; iter < 2; iter++) {
+                                IdStringList bel;
+                                resolvePinBel(pinlines[iter], iobelre, bel);
+                                io_cells[iter]->setAttr(IdString(ID_BEL), bel.str(ctx));
+                                debug_cell(io_cells[iter]->name, bel);
                             }
+                        } else {
+                            // Single-ended RTL port paired with a differential pin pair P,N in CST
+                            IdStringList bel_p, bel_n;
+                            resolvePinBel(pinlines[0], iobelre, bel_p);
+                            resolvePinBel(pinlines[1], iobelre, bel_n);
+                            ci->setAttr(IdString(ID_BEL), bel_p.str(ctx));
+                            ci->setAttr(id_DIFF_N_BEL, bel_n.str(ctx));
+                            debug_cell(ci->name, bel_p);
                         }
+                    } else {
+                        IdStringList bel;
+                        resolvePinBel(pinlines[0], iobelre, bel);
+                        ci->setAttr(IdString(ID_BEL), bel.str(ctx));
+                        debug_cell(ci->name, bel);
                     }
                 } break;
                 case hclk: {
