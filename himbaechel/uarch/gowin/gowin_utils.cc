@@ -298,6 +298,33 @@ BelId GowinUtils::get_dlldly_bel(BelId io_bel)
     return BelId();
 }
 
+BelId GowinUtils::get_dqs_bel(BelId io_bel, BelId *dll_bel)
+{
+    const Extra_chip_data_POD *extra = reinterpret_cast<const Extra_chip_data_POD *>(ctx->chip_info->extra_data.get());
+    IdStringList io_name = ctx->getBelName(io_bel);
+    for (auto &entry : extra->io_dqs_bels) {
+        if (IdStringList::parse(ctx, IdString(entry.io).str(ctx)) == io_name) {
+            if (dll_bel != nullptr) {
+                *dll_bel = ctx->getBelByName(IdStringList::parse(ctx, IdString(entry.dll).str(ctx)));
+            }
+            return ctx->getBelByName(IdStringList::parse(ctx, IdString(entry.dqs).str(ctx)));
+        }
+    }
+    return BelId();
+}
+
+BelId GowinUtils::get_dll_bel_for_dqs(BelId dqs_bel)
+{
+    const Extra_chip_data_POD *extra = reinterpret_cast<const Extra_chip_data_POD *>(ctx->chip_info->extra_data.get());
+    IdStringList dqs_name = ctx->getBelName(dqs_bel);
+    for (auto &entry : extra->io_dqs_bels) {
+        if (IdStringList::parse(ctx, IdString(entry.dqs).str(ctx)) == dqs_name) {
+            return ctx->getBelByName(IdStringList::parse(ctx, IdString(entry.dll).str(ctx)));
+        }
+    }
+    return BelId();
+}
+
 BelId GowinUtils::get_dhcen_bel(WireId hclkin_wire, IdString &side)
 {
     const Extra_chip_data_POD *extra = reinterpret_cast<const Extra_chip_data_POD *>(ctx->chip_info->extra_data.get());
