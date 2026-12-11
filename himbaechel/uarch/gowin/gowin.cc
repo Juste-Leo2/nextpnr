@@ -145,6 +145,7 @@ po::options_description GowinImpl::getUArchOptions()
     specific.add_options()("disable_gp_clock_routing", "disable clock network routing from GP pins");
     specific.add_options()("sspi_as_gpio", "use SSPI pins as GPIO");
     specific.add_options()("i2c_as_gpio", "use I2C pins as GPIO");
+    specific.add_options()("allow-unconstrained", "allow unconstrained IOs");
     return specific;
 }
 
@@ -920,6 +921,52 @@ void GowinImpl::prePlace()
             fast_logic_cell.at(loc.x, loc.y).resize(37);
         }
     }
+    // Sync any cells already placed before prePlace (e.g. from --pre-place scripts).
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->bel != BelId()) {
+            notifyBelChange(ci->bel, ci);
+        }
+    }
+    // Lock single-tile region constraints (e.g. INS_LOC R#C#) before HeAP runs so
+    // unconstrained cells cannot lock out or rip up strictly pinned logic cells.
+    std::vector<CellInfo *> pinned_cells;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->bel != BelId() || ci->cluster != ClusterId() || ci->region == nullptr || !ci->region->constr_bels ||
+            ci->region->bels.empty())
+            continue;
+        auto it = ci->region->bels.begin();
+        Loc first_loc = ctx->getBelLocation(*it);
+        bool single_tile = true;
+        for (; it != ci->region->bels.end(); ++it) {
+            Loc loc = ctx->getBelLocation(*it);
+            if (loc.x != first_loc.x || loc.y != first_loc.y) {
+                single_tile = false;
+                break;
+            }
+        }
+        if (single_tile)
+            pinned_cells.push_back(ci);
+    }
+    std::sort(pinned_cells.begin(), pinned_cells.end(),
+              [](const CellInfo *a, const CellInfo *b) { return a->name < b->name; });
+    for (CellInfo *ci : pinned_cells) {
+        std::vector<BelId> cands;
+        for (BelId b : ci->region->bels) {
+            if (ctx->isValidBelForCellType(ci->type, b) && ctx->checkBelAvail(b))
+                cands.push_back(b);
+        }
+        std::sort(cands.begin(), cands.end(), [this](BelId a, BelId b) {
+            return ctx->getBelLocation(a).z < ctx->getBelLocation(b).z;
+        });
+        for (BelId b : cands) {
+            ctx->bindBel(b, ci, PlaceStrength::STRENGTH_FIXED);
+            if (ctx->isBelLocationValid(b))
+                break;
+            ctx->unbindBel(b);
+        }
+    }
 }
 
 void GowinImpl::postPlace()
@@ -1611,10 +1658,13 @@ void GowinImpl::notifyBelChange(BelId bel, CellInfo *cell)
     case ID_MUX2_LUT5:
     case ID_MUX2_LUT6:
     case ID_MUX2_LUT7:
-    case ID_MUX2_LUT8:
+    case ID_MUX2_LUT8: {
+        if (fast_logic_cell.width() == 0)
+            return;
         auto loc = ctx->getBelLocation(bel);
         fast_logic_cell.at(loc.x, loc.y).at(loc.z) = cell;
         return;
+    }
     }
 
     if (cell != nullptr && !is_dsp(cell)) {
@@ -1686,6 +1736,9 @@ void GowinImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
     cfg.cellGroups.back().insert(id_ALU);
 
     cfg.placeAllAtOnce = true;
+
+    // Legalise region-constrained cells (e.g. INS_LOC) before unconstrained cells fill their tile.
+    cfg.get_cell_legalisation_weight = [](Context *, CellInfo *ci) { return ci->region != nullptr ? 10000.0f : 1.0f; };
 
     // Treat control and constants like IO buffers, because they have only one possible location
     cfg.ioBufTypes.insert(id_GOWIN_VCC);

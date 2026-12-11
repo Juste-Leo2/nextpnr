@@ -169,6 +169,10 @@ void GowinPacker::pack_iobs(void)
     log_info("Pack IOBs...\n");
     trim_nextpnr_iobs();
     std::vector<IdString> cells_to_remove;
+    std::vector<CellInfo *> unconstrained_ios;
+    pool<BelId> reserved_n_bels;
+    pool<int> sstl_banks;
+    const IdString id_diff_n_bel = ctx->id("DIFF_N_BEL");
 
     for (auto &cell : ctx->cells) {
         CellInfo &ci = *cell.second;
@@ -183,7 +187,14 @@ void GowinPacker::pack_iobs(void)
         }
 
         if (ci.attrs.count(id_BEL) == 0) {
-            log_error("Unconstrained IO:%s\n", ctx->nameOf(&ci));
+            unconstrained_ios.push_back(&ci);
+            continue;
+        }
+        if (ci.attrs.count(id_diff_n_bel)) {
+            BelId nb = ctx->getBelByNameStr(ci.attrs.at(id_diff_n_bel).as_string());
+            if (nb != BelId()) {
+                reserved_n_bels.insert(nb);
+            }
         }
         BelId io_bel = bind_io(ci);
         Loc io_loc = ctx->getBelLocation(io_bel);
@@ -194,6 +205,59 @@ void GowinPacker::pack_iobs(void)
             config_simple_io(ci);
         }
         make_iob_nets(ci);
+
+        // Track banks configured with SSTL/HSTL so unconstrained IOs avoid 1.5V/VREF banks.
+        for (const auto &attr : ci.attrs) {
+            const std::string &aname = attr.first.str(ctx);
+            if (aname.rfind("&IO_TYPE=SSTL", 0) == 0 || aname.rfind("&IO_TYPE=HSTL", 0) == 0) {
+                for (int i = 0; i < ctx->package_info->pads.ssize(); i++) {
+                    const PadInfoPOD &pad = ctx->package_info->pads[i];
+                    if (ctx->getBelByName(IdStringList::concat(IdString(pad.tile), IdString(pad.bel))) == io_bel) {
+                        sstl_banks.insert(pad.pad_bank);
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if (!unconstrained_ios.empty()) {
+        if (!ctx->args.options.count("allow-unconstrained")) {
+            log_error("Unconstrained IO:%s (override this error with --vopt allow-unconstrained)\n",
+                      ctx->nameOf(unconstrained_ios[0]));
+        }
+        for (CellInfo *ci : unconstrained_ios) {
+            BelId chosen_bel;
+            for (int pass = 0; pass < 2 && chosen_bel == BelId(); ++pass) {
+                for (int i = 0; i < ctx->package_info->pads.ssize(); ++i) {
+                    const PadInfoPOD &pad = ctx->package_info->pads[i];
+                    if (pass == 0 && (pad.pad_function != 0 || sstl_banks.count(pad.pad_bank))) {
+                        continue;
+                    }
+                    BelId cand = ctx->getBelByName(IdStringList::concat(IdString(pad.tile), IdString(pad.bel)));
+                    if (cand != BelId() && !reserved_n_bels.count(cand) && ctx->checkBelAvail(cand)) {
+                        chosen_bel = cand;
+                        break;
+                    }
+                }
+            }
+            if (chosen_bel == BelId()) {
+                log_error("No available bonded IO BEL for unconstrained IO '%s'\n", ctx->nameOf(ci));
+            }
+            log_warning("IO '%s' is unconstrained and will be automatically placed at %s.\n", ctx->nameOf(ci),
+                        ctx->nameOfBel(chosen_bel));
+            ci->setAttr(id_BEL, std::string(ctx->nameOfBel(chosen_bel)));
+            BelId io_bel = bind_io(*ci);
+            Loc io_loc = ctx->getBelLocation(io_bel);
+            if (io_loc.y == ctx->getGridDimY() - 1) {
+                config_bottom_row(*ci, io_loc);
+            }
+            if (gwu.is_simple_io_bel(io_bel)) {
+                config_simple_io(*ci);
+            }
+            make_iob_nets(*ci);
+        }
     }
 
     for (auto cell : cells_to_remove) {
