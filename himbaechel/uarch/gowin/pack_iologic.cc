@@ -405,9 +405,12 @@ void GowinPacker::pack_ides_iol(CellInfo &ci, std::vector<IdString> &nets_to_rem
         }
     }
     // disconnect D input: it is wired internally
-    nets_to_remove.push_back(ci.getPort(in_port)->name);
-    in_iob->disconnectPort(id_O);
+    NetInfo *d_net = ci.getPort(in_port);
     ci.disconnectPort(in_port);
+    if (d_net != nullptr && d_net->users.empty()) {
+        nets_to_remove.push_back(d_net->name);
+        in_iob->disconnectPort(id_O);
+    }
     if (ci.type == id_IOLOGICI_EMPTY) {
         if (ci.attrs.count(id_HAS_REG) == 0) {
             ci.movePortTo(id_Q, in_iob, id_O);

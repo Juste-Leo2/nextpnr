@@ -40,6 +40,7 @@ struct GowinImpl : HimbaechelAPI
     void notifyBelChange(BelId bel, CellInfo *cell) override;
 
     delay_t estimateDelay(WireId src, WireId dst) const override;
+    bool getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort, DelayQuad &delay) const override;
 
     // Bel bucket functions
     IdString getBelBucketForCellType(IdString cell_type) const override;
@@ -1725,6 +1726,14 @@ void GowinImpl::notifyBelChange(BelId bel, CellInfo *cell)
         }
         dsp_bel2cell.erase(bel);
     }
+}
+
+bool GowinImpl::getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort, DelayQuad &delay) const
+{
+    // Async CLEAR/PRESET -> Q is a reset recovery path, not a synchronous combinational stage.
+    if (is_dff(cell) && toPort == id_Q && fromPort.in(id_CLEAR, id_PRESET))
+        return false;
+    return ctx->get_cell_delay_default(cell, fromPort, toPort, delay);
 }
 
 void GowinImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
