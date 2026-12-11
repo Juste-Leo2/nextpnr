@@ -22,6 +22,7 @@
 #include "util.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <queue>
 #include <set>
@@ -85,8 +86,9 @@ struct GowinGlobalRouter
         bool res;
         if (src == src_wire && (src_type == id_PLL_O || (!src_is_outpin))) {
             bool dst_is_spine = dst_name.str(ctx).rfind("SPINE", 0) == 0;
+            bool dst_is_hclk_in = dst_type == id_HCLK && dst_name.str(ctx).rfind("HCLK_IN", 0) == 0;
             bool src_is_gate = gwu.wire_is_clock_gate(src);
-            res = (src_valid && (dst_is_spine || dst_type == id_PLL_O)) || (src_is_gate && dst_valid);
+            res = (src_valid && (dst_is_spine || dst_type == id_PLL_O || dst_is_hclk_in)) || (src_is_gate && dst_valid);
         } else {
             res = (src_valid && dst_valid) || (src_valid && is_local(dst_type)) || (is_local(src_type) && dst_valid);
         }
@@ -217,8 +219,10 @@ struct GowinGlobalRouter
                 // Add to the queue
                 visit.push(prev);
                 backtrace[prev] = pip;
-                // Stop at the driver or an already-routed HCLK branch of the same net.
-                if (prev == src || (ctx->getWireType(prev) == id_HCLK && ctx->getBoundWireNet(prev) == net)) {
+                // Stop as soon as we reach the driver or an already-routed HCLK / HCLKMUX branch of this net.
+                if (prev == src || (ctx->getBoundWireNet(prev) == net &&
+                                    (ctx->getWireType(prev) == id_HCLK ||
+                                     ctx->getWireName(prev)[1].str(ctx).rfind("HCLKMUX", 0) == 0))) {
                     hit_wire = prev;
                     goto done;
                 }
@@ -289,6 +293,64 @@ struct GowinGlobalRouter
             ctx->bindWire(src, net, STRENGTH_LOCKED);
         }
 
+        // Detect multi-edge HCLK routing (e.g. Left + Bottom banks from one PLL): route all HCLK sectors
+        // symmetrically through the inter-bank bridge (HCLK_BANK_OUT -> HCLKMUX -> HCLK_BANK_IN -> HCLK*_SECT*_IN)
+        // instead of bypassing the bridge on the PLL's own edge, and enter the bridge on a sink-bearing edge.
+        auto hclk_edge_bit = [&](Loc loc) -> uint8_t {
+            uint8_t bit = 0;
+            if (loc.x == 0)
+                bit |= 1;
+            else if (loc.x == ctx->getGridDimX() - 1)
+                bit |= 2;
+            if (loc.y == 0)
+                bit |= 4;
+            else if (loc.y == ctx->getGridDimY() - 1)
+                bit |= 8;
+            return bit;
+        };
+        uint8_t hclk_edge_mask = 0;
+        if (!gwu.has_5A_HCLK()) {
+            for (auto usr : net->users) {
+                if (usr.port == id_FCLK && usr.cell != nullptr && usr.cell->bel != BelId()) {
+                    hclk_edge_mask |= hclk_edge_bit(ctx->getBelLocation(usr.cell->bel));
+                }
+            }
+        }
+        int hclk_edges = 0;
+        for (int b = 0; b < 4; ++b)
+            if (hclk_edge_mask & (1 << b))
+                ++hclk_edges;
+        const bool multi_edge_hclk = (hclk_edges >= 2);
+        uint8_t preferred_bridge_edges = 0;
+        if (multi_edge_hclk && net->driver.cell != nullptr && net->driver.cell->bel != BelId() &&
+            net->driver.cell->type.in(id_rPLL, id_PLLVR, id_PLLA)) {
+            Loc src_loc = ctx->getBelLocation(net->driver.cell->bel);
+            uint8_t quad_edges = (src_loc.x < ctx->getGridDimX() / 2 ? 1 : 2) |
+                                 (src_loc.y < ctx->getGridDimY() / 2 ? 4 : 8);
+            preferred_bridge_edges = quad_edges & hclk_edge_mask;
+        }
+        auto sym_hclk_filter = [&](PipId pip) -> bool {
+            if (!multi_edge_hclk)
+                return true;
+            WireId p_dst = ctx->getPipDstWire(pip);
+            WireId p_src = ctx->getPipSrcWire(pip);
+            if (ctx->getWireType(p_src) != id_HCLK)
+                return true;
+            std::string sn = ctx->getWireName(p_src)[1].str(ctx);
+            if (sn.rfind("HCLK_IN", 0) != 0)
+                return true;
+            std::string dn = ctx->getWireName(p_dst)[1].str(ctx);
+            if (ctx->getWireType(p_dst) == id_HCLK && dn.rfind("HCLK", 0) == 0 &&
+                dn.find("_SECT") != std::string::npos)
+                return false;
+            if (preferred_bridge_edges != 0 &&
+                ctx->getWireType(p_dst).in(id_GLOBAL_CLK, id_HCLK) &&
+                dn.rfind("HCLK", 0) == 0 && dn.find("BANK_OUT") != std::string::npos &&
+                (hclk_edge_bit(ctx->getPipLocation(pip)) & preferred_bridge_edges) == 0)
+                return false;
+            return true;
+        };
+
         std::vector<PortRef> ordered_users;
         ordered_users.reserve(net->users.entries());
         for (auto usr : net->users) {
@@ -309,7 +371,10 @@ struct GowinGlobalRouter
             bool bfs_res;
             bfs_res = backwards_bfs_route(
                     net, src, dst, 1000000, false,
-                    [&](PipId pip, WireId src_wire) { return (is_relaxed_sink(usr) || pip_filter(pip, src)); }, path);
+                    [&](PipId pip, WireId src_wire) {
+                        return (is_relaxed_sink(usr) || pip_filter(pip, src)) && sym_hclk_filter(pip);
+                    },
+                    path);
             if (bfs_res) {
                 routed = routed == ROUTED_PARTIALLY ? routed : ROUTED_ALL;
             } else {
