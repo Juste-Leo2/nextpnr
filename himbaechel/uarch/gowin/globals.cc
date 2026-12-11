@@ -1728,6 +1728,43 @@ struct GowinGlobalRouter
                     }
                 }
             }
+
+            NetInfo *vcc_net = ctx->nets.at(ctx->id("$PACKER_VCC")).get();
+            NetInfo *vss_net = ctx->nets.at(ctx->id("$PACKER_GND")).get();
+            std::vector<std::pair<int, IdString>> auto_cands;
+            for (IdString net_name : seg_nets) {
+                NetInfo *ni = ctx->nets.at(net_name).get();
+                if (ni == vcc_net || ni == vss_net || ni->driver.cell == nullptr || ni->driver.cell->bel == BelId())
+                    continue;
+                int sinks_num = ni->users.entries();
+                if (sinks_num < 24)
+                    continue;
+                Loc src_loc = ctx->getBelLocation(ni->driver.cell->bel);
+                int far_sinks = 0;
+                for (auto usr : ni->users) {
+                    if (usr.cell == nullptr || usr.cell->bel == BelId())
+                        continue;
+                    Loc sloc = ctx->getBelLocation(usr.cell->bel);
+                    if (std::abs(sloc.x - src_loc.x) > 4 || std::abs(sloc.y - src_loc.y) > 4)
+                        ++far_sinks;
+                }
+                if (sinks_num > 50 || far_sinks >= 12)
+                    auto_cands.push_back({sinks_num, net_name});
+            }
+            std::stable_sort(auto_cands.begin(), auto_cands.end(),
+                             [](const auto &a, const auto &b) { return a.first > b.first; });
+            pool<IdString> lw_routed;
+            for (auto [sinks_num, net_name] : auto_cands) {
+                (void)sinks_num;
+                NetInfo *ni = ctx->nets.at(net_name).get();
+                if (route_longwire_net(ni, -1))
+                    lw_routed.insert(net_name);
+            }
+            if (!lw_routed.empty()) {
+                seg_nets.erase(std::remove_if(seg_nets.begin(), seg_nets.end(),
+                                              [&](IdString n) { return lw_routed.count(n) != 0; }),
+                               seg_nets.end());
+            }
         }
 
         // segmented nets
