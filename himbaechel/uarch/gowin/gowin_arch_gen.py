@@ -452,6 +452,7 @@ class ChipExtraData(BBAStruct):
 class PackageExtraData(BBAStruct):
     strs: StringPool
     cst: list
+    disabled_plls: list = field(default_factory = list)
 
     def serialise_lists(self, context: str, bba: BBAWriter):
         bba.label(f"{context}_constraints")
@@ -461,9 +462,14 @@ class PackageExtraData(BBAStruct):
             bba.u32(col)
             bba.u32(ord(bel[0])-ord('A')+IOBA_Z)
             bba.u32(self.strs.id(iostd).index if iostd else 0)
+        bba.label(f"{context}_disabled_plls")
+        for (col, row) in self.disabled_plls:
+            bba.u16(col)
+            bba.u16(row)
 
     def serialise(self, context: str, bba: BBAWriter):
         bba.slice(f"{context}_constraints", len(self.cst))
+        bba.slice(f"{context}_disabled_plls", len(self.disabled_plls))
 
 @dataclass
 class PadExtraData(BBAStruct):
@@ -1787,8 +1793,8 @@ def create_pll_tiletype(chip: Chip, db: chipdb, x: int, y: int, ttyp: int, tdesc
     if tdesc.sfx != 0:
         tiletype += f"_{tdesc.sfx}"
 
-    # disabled PLLs
-    if tdesc.extra_func and 'disabled' in tdesc.extra_func and 'PLL' in tdesc.extra_func['disabled']:
+    # disabled PLLs (unconditional; package-specific restrictions are stored in PackageExtraData)
+    if tdesc.extra_func and 'disabled' in tdesc.extra_func and tdesc.extra_func['disabled'].get('PLL'):
         tiletype += '_disabled'
         tt = chip.create_tile_type(tiletype)
         tt.extra_data = TileExtraData(chip.strs.id(typename))
@@ -1846,6 +1852,11 @@ def create_packages(chip: Chip, db: chipdb):
             col = db.cols - 1
         return (f'X{col}Y{row}', f'IOB{bel_idx}')
 
+    disabled_plls_by_pkg = {}
+    for (row, col), func in sorted(db.extra_func.items()):
+        for pkgname in func.get('disabled', {}).get('PLL_packages', ()):
+            disabled_plls_by_pkg.setdefault(pkgname, []).append((col, row))
+
     created_pkgs = set()
     for partno_spd, partdata in db.packages.items():
         pkgname, variant, spd = partdata
@@ -1855,8 +1866,10 @@ def create_packages(chip: Chip, db: chipdb):
         created_pkgs.add(partno)
         pkg = chip.create_package(partno)
 
-        if variant in db.sip_cst and pkgname in db.sip_cst[variant]:
-            pkg.extra_data = PackageExtraData(chip.strs, db.sip_cst[variant][pkgname])
+        cst = db.sip_cst.get(variant, {}).get(pkgname, [])
+        disabled_plls = disabled_plls_by_pkg.get(pkgname, [])
+        if cst or disabled_plls:
+            pkg.extra_data = PackageExtraData(chip.strs, cst, disabled_plls)
 
         for pinno, pininfo in db.pinout[variant][pkgname].items():
             io_loc, cfgs = pininfo

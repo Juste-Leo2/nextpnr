@@ -233,6 +233,17 @@ void GowinImpl::init(Context *ctx)
         log_error("No package for partnumber %s\n", partno.c_str(ctx));
     }
 
+    if (!ctx->package_info->extra_data.is_null()) {
+        const Extra_package_data_POD *extra =
+                reinterpret_cast<const Extra_package_data_POD *>(ctx->package_info->extra_data.get());
+        for (auto loc : extra->disabled_plls) {
+            BelId pll_bel = ctx->getBelByLocation(Loc(loc.x, loc.y, BelZ::PLL_Z));
+            if (pll_bel != BelId()) {
+                inactive_bels.insert(pll_bel);
+            }
+        }
+    }
+
     // constraints
     if (args.options.count("cst")) {
         ctx->settings[ctx->id("cst.filename")] = args.options["cst"].as<std::string>();
@@ -635,7 +646,8 @@ void GowinImpl::place_constrained_hclk_cells()
     if (chip_has_pll_hclk) {
         // gather free PLL bels
         for (auto bel : ctx->getBels()) {
-            if (ctx->getBelType(bel).in(id_rPLL, id_PLLVR) && !ctx->getBoundBelCell(bel)) {
+            if (ctx->getBelType(bel).in(id_rPLL, id_PLLVR) && !ctx->getBoundBelCell(bel) &&
+                ctx->isValidBelForCellType(ctx->getBelType(bel), bel)) {
                 free_pll_bels.insert(bel);
             }
         }
@@ -1111,6 +1123,9 @@ IdString GowinImpl::getBelBucketForCellType(IdString cell_type) const
 
 bool GowinImpl::isValidBelForCellType(IdString cell_type, BelId bel) const
 {
+    if (inactive_bels.count(bel)) {
+        return false;
+    }
     if (cell_type == id_DUMMY_CELL) {
         return true;
     }
