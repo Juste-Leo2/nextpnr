@@ -216,6 +216,13 @@ NPNR_PACKED_STRUCT(struct HclkDiv2_POD {
     int16_t z;
 });
 
+NPNR_PACKED_STRUCT(struct LwGate_POD {
+    int16_t x;
+    int16_t y;
+    uint32_t wire;
+    uint32_t clk_wire;
+});
+
 NPNR_PACKED_STRUCT(struct Extra_package_data_POD { RelSlice<Constraint_POD> cst; });
 
 NPNR_PACKED_STRUCT(struct Extra_chip_data_POD {
@@ -234,6 +241,7 @@ NPNR_PACKED_STRUCT(struct Extra_chip_data_POD {
     RelSlice<SpineSelectWire_POD> spine_select_wires_bottom;
     RelSlice<Io2Hclk_POD> io_to_hclk;
     RelSlice<HclkDiv2_POD> hclk_div2;
+    RelSlice<LwGate_POD> lw_gates;
 
     // chip flags
     static constexpr int32_t HAS_SP32 = 1;

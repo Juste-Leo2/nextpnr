@@ -126,6 +126,27 @@ int GowinUtils::get_segments_count(void) const
     return extra->segments.ssize();
 }
 
+bool GowinUtils::has_longwires(void) const
+{
+    const Extra_chip_data_POD *extra = reinterpret_cast<const Extra_chip_data_POD *>(ctx->chip_info->extra_data.get());
+    return extra->lw_gates.ssize() > 0;
+}
+
+int GowinUtils::get_lw_gates_count(void) const
+{
+    const Extra_chip_data_POD *extra = reinterpret_cast<const Extra_chip_data_POD *>(ctx->chip_info->extra_data.get());
+    return extra->lw_gates.ssize();
+}
+
+void GowinUtils::get_lw_gate(int idx, int &x, int &y, IdString &wire, IdString &clk_wire) const
+{
+    const Extra_chip_data_POD *extra = reinterpret_cast<const Extra_chip_data_POD *>(ctx->chip_info->extra_data.get());
+    x = extra->lw_gates[idx].x;
+    y = extra->lw_gates[idx].y;
+    wire = IdString(extra->lw_gates[idx].wire);
+    clk_wire = IdString(extra->lw_gates[idx].clk_wire);
+}
+
 void GowinUtils::get_segment_region(int s_i, int &seg_idx, int &x, int &min_x, int &min_y, int &max_x, int &max_y) const
 {
     const Extra_chip_data_POD *extra = reinterpret_cast<const Extra_chip_data_POD *>(ctx->chip_info->extra_data.get());

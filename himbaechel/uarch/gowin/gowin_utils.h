@@ -15,6 +15,7 @@ static constexpr uint32_t FLAG_SIMPLE_IO = 0x100;
 namespace WireFlags {
 static constexpr uint32_t FLAG_CLOCK_GATE = 0x1;
 static constexpr uint32_t FLAG_BOTTOM_HALF = 0x2;
+static constexpr uint32_t FLAG_LW_WIRE = 0x4;
 } // namespace WireFlags
 
 struct GowinUtils
@@ -59,6 +60,11 @@ struct GowinUtils
     void get_segment_wires(int s_i, WireId &top, WireId &bottom) const;
     void get_segment_top_gate_wires(int s_i, WireId &wire0, WireId &wire1) const;
     void get_segment_bottom_gate_wires(int s_i, WireId &wire0, WireId &wire1) const;
+
+    // Long wires (GW2A-18C)
+    bool has_longwires(void) const;
+    int get_lw_gates_count(void) const;
+    void get_lw_gate(int idx, int &x, int &y, IdString &wire, IdString &clk_wire) const;
 
     // ports
     inline bool port_used(CellInfo *cell, IdString port_name)
@@ -179,10 +185,17 @@ struct GowinUtils
                 id_SPINE25, id_SPINE26, id_SPINE27, id_SPINE28, id_SPINE29, id_SPINE30, id_SPINE31);
     }
 
+    inline bool is_lw_wire(WireId wire) const
+    {
+        return chip_wire_info(ctx->chip_info, wire).flags & WireFlags::FLAG_LW_WIRE;
+    }
+
     // pips
     inline bool is_global_pip(PipId pip) const
     {
-        return is_global_wire(ctx->getPipSrcWire(pip)) || is_global_wire(ctx->getPipDstWire(pip));
+        WireId src = ctx->getPipSrcWire(pip);
+        WireId dst = ctx->getPipDstWire(pip);
+        return is_global_wire(src) || is_global_wire(dst) || is_lw_wire(src) || is_lw_wire(dst);
     }
 
     inline bool is_segment_pip(PipId pip) const { return ctx->getWireType(ctx->getPipDstWire(pip)) == id_LW_TAP; }

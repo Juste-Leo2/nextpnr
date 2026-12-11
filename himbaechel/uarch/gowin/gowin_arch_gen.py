@@ -18,6 +18,7 @@ BEL_FLAG_SIMPLE_IO = 0x100
 # Wire flags
 WIRE_FLAG_CLOCK_GATE    = 0x1
 WIRE_FLAG_BOTTOM_HALF   = 0x2 # the wire is located in the bottom half of the chip
+WIRE_FLAG_LW_WIRE       = 0x4 # dedicated long wire clock/splitter/mux node
 
 # Chip flags
 CHIP_HAS_SP32               = 0x1
@@ -326,6 +327,22 @@ class HclkDiv2(BBAStruct):
         bba.u16(self.y)
         bba.u16(self.z)
 
+# logic/IO CLK2 -> center LW mux gate
+@dataclass
+class LwGate(BBAStruct):
+    x: int
+    y: int
+    wire: IdString
+    clk_wire: IdString
+
+    def serialise_lists(self, context: str, bba: BBAWriter):
+        pass
+    def serialise(self, context: str, bba: BBAWriter):
+        bba.u16(self.x)
+        bba.u16(self.y)
+        bba.u32(self.wire.index)
+        bba.u32(self.clk_wire.index)
+
 @dataclass
 class ChipExtraData(BBAStruct):
     strs: StringPool
@@ -344,6 +361,7 @@ class ChipExtraData(BBAStruct):
     spine_select_wires_bottom: list[SpineSelectWire] = field(default_factory = list)
     io_to_hclk: list[Io2Hclk] = field(default_factory = list)
     hclk_div2: list[HclkDiv2] = field(default_factory = list)
+    lw_gates: list[LwGate] = field(default_factory = list)
 
     def set_dcs_prefix(self, prefix: str):
         self.dcs_prefix = self.strs.id(prefix)
@@ -396,6 +414,9 @@ class ChipExtraData(BBAStruct):
     def add_hclkdiv2(self, hclk_idx: int, x: int, y: int, z: int):
         self.hclk_div2.append(HclkDiv2(hclk_idx, x, y, z))
 
+    def add_lw_gate(self, x: int, y: int, wire: str, clk_wire: str):
+        self.lw_gates.append(LwGate(x, y, self.strs.id(wire), self.strs.id(clk_wire)))
+
     def serialise_lists(self, context: str, bba: BBAWriter):
         self.bottom_io.serialise_lists(f"{context}_bottom_io", bba)
         for i, t in enumerate(self.segments):
@@ -430,6 +451,9 @@ class ChipExtraData(BBAStruct):
         bba.label(f"{context}_hclk_div2")
         for i, t in enumerate(self.hclk_div2):
             t.serialise(f"{context}_hclk_div2{i}", bba)
+        bba.label(f"{context}_lw_gates")
+        for i, t in enumerate(self.lw_gates):
+            t.serialise(f"{context}_lw_gate{i}", bba)
 
     def serialise(self, context: str, bba: BBAWriter):
         bba.u32(self.flags)
@@ -447,6 +471,7 @@ class ChipExtraData(BBAStruct):
         bba.slice(f"{context}_spine_select_wires_bottom", len(self.spine_select_wires_bottom))
         bba.slice(f"{context}_io_to_hclk", len(self.io_to_hclk))
         bba.slice(f"{context}_hclk_div2", len(self.hclk_div2))
+        bba.slice(f"{context}_lw_gates", len(self.lw_gates))
 
 @dataclass
 class PackageExtraData(BBAStruct):
@@ -883,16 +908,28 @@ def create_switch_matrix(tt: TileType, db: chipdb, x: int, y: int):
 
     # clock wires
     # always mark clock wires with location flag
+    def is_lw_global_wire(name: str) -> bool:
+        if name.startswith(('LWT', 'LWB', 'LWSPINEBL', 'LWSPINEBR', 'LWSPINETR', 'LWSPINEB1R', 'LWSPINEB1L')):
+            return True
+        if name.startswith('UNK') and name[3:].isdigit():
+            idx = int(name[3:])
+            return (154 <= idx <= 169) or (1049 <= idx <= 1128)
+        return False
+
     for dst, srcs in db[y, x].clock_pips.items():
         if not tt.has_wire(dst):
             wire = tt.create_wire(dst, "GLOBAL_CLK")
             if hasattr(db, "last_top_row") and y > db.last_top_row:
                 wire.flags |= WIRE_FLAG_BOTTOM_HALF
+            if is_lw_global_wire(dst):
+                wire.flags |= WIRE_FLAG_LW_WIRE
         for src in srcs.keys():
             if not tt.has_wire(src):
                 wire = tt.create_wire(src, "GLOBAL_CLK")
                 if hasattr(db, "last_top_row") and y > db.last_top_row:
                     wire.flags |= WIRE_FLAG_BOTTOM_HALF
+                if is_lw_global_wire(src):
+                    wire.flags |= WIRE_FLAG_LW_WIRE
             src_tm_class = get_tm_class(db, src)
             tt.create_pip(src, dst, src_tm_class)
 
@@ -1942,6 +1979,10 @@ def create_extra_data(chip: Chip, db: chipdb, chip_flags: int):
         for hclk_idx, div2 in db.hclk_div2.items():
             for row_col_idx in sorted(div2):
                 chip.extra_data.add_hclkdiv2(hclk_idx, row_col_idx[1], row_col_idx[0], row_col_idx[2] + CLKDIV2_0_Z)
+    # create LW gates
+    for (lw_y, lw_x), extra in sorted(db.extra_func.items()):
+        for clk_name, wire_name in extra.get('lw_gates', []):
+            chip.extra_data.add_lw_gate(lw_x, lw_y, wire_name, clk_name)
 
 def create_timing_info(chip: Chip, db: chipdb.Device):
     def group_to_timingvalue(group):
